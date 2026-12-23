@@ -51,4 +51,8 @@ public interface HologramApi {
      * @return 注册表实例
      */
     AnimationRegistry animations();
+
+    default com.oolongho.holograms.api.registry.DisplayData displayData() {
+        throw new UnsupportedOperationException("Display data is unavailable");
+    }
 }

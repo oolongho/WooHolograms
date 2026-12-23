@@ -205,39 +205,46 @@ public class HologramEditorImpl implements HologramEditor {
         }
         applied = true;
 
-        if (facing != null) hologram.setFacing(facing);
-        if (pitchSet != null) hologram.setPitch(pitch);
-        if (billboard != null) hologram.setBillboard(billboard);
-        if (alignment != null) hologram.setAlignment(alignment);
-        if (doubleSided != null) hologram.setDoubleSided(doubleSided);
-        if (backgroundAlpha != null) hologram.setBackgroundAlpha(backgroundAlpha);
-        if (backgroundColor != null) hologram.setBackgroundColor(backgroundColor);
-        if (lineWidth != null) hologram.setLineWidth(lineWidth);
-        if (lineHeight != null) hologram.setLineHeight(lineHeight);
-        if (scaleX != null || scaleY != null || scaleZ != null) {
-            hologram.setScale(
-                    scaleX != null ? scaleX : hologram.getScaleX(),
-                    scaleY != null ? scaleY : hologram.getScaleY(),
-                    scaleZ != null ? scaleZ : hologram.getScaleZ());
+        synchronized (hologram.getStateLock()) {
+            hologram.beginBatch();
+            try {
+                if (facing != null) hologram.setFacing(facing);
+                if (pitchSet != null) hologram.setPitch(pitch);
+                if (billboard != null) hologram.setBillboard(billboard);
+                if (alignment != null) hologram.setAlignment(alignment);
+                if (doubleSided != null) hologram.setDoubleSided(doubleSided);
+                if (backgroundAlpha != null) hologram.setBackgroundAlpha(backgroundAlpha);
+                if (backgroundColor != null) hologram.setBackgroundColor(backgroundColor);
+                if (lineWidth != null) hologram.setLineWidth(lineWidth);
+                if (lineHeight != null) hologram.setLineHeight(lineHeight);
+                if (scaleX != null || scaleY != null || scaleZ != null) {
+                    hologram.setScale(
+                            scaleX != null ? scaleX : hologram.getScaleX(),
+                            scaleY != null ? scaleY : hologram.getScaleY(),
+                            scaleZ != null ? scaleZ : hologram.getScaleZ());
+                }
+                if (translationX != null || translationY != null || translationZ != null) {
+                    hologram.setTranslation(
+                            translationX != null ? translationX : hologram.getTranslationX(),
+                            translationY != null ? translationY : hologram.getTranslationY(),
+                            translationZ != null ? translationZ : hologram.getTranslationZ());
+                }
+                if (shadowRadius != null) hologram.setShadowRadius(shadowRadius);
+                if (shadowStrength != null) hologram.setShadowStrength(shadowStrength);
+                if (glowColor != null) hologram.setGlowColor(glowColor);
+                if (brightness != null) hologram.setBrightness(brightness);
+                if (chromaBackground != null) hologram.setChromaBackground(chromaBackground);
+                if (chromaGlow != null) hologram.setChromaGlow(chromaGlow);
+                if (displayRange != null) hologram.setDisplayRange(displayRange);
+                if (updateRange != null) hologram.setUpdateRange(updateRange);
+                if (updateInterval != null) hologram.setUpdateInterval(updateInterval);
+                // null = 不修改；空字符串 = 清除权限（hasPermission 视 null/空为无限制）
+                if (permission != null) hologram.setPermission(permission);
+                if (!flags.isEmpty()) hologram.addFlags(flags.toArray(new EnumFlag[0]));
+            } finally {
+                hologram.endBatch();
+            }
         }
-        if (translationX != null || translationY != null || translationZ != null) {
-            hologram.setTranslation(
-                    translationX != null ? translationX : hologram.getTranslationX(),
-                    translationY != null ? translationY : hologram.getTranslationY(),
-                    translationZ != null ? translationZ : hologram.getTranslationZ());
-        }
-        if (shadowRadius != null) hologram.setShadowRadius(shadowRadius);
-        if (shadowStrength != null) hologram.setShadowStrength(shadowStrength);
-        if (glowColor != null) hologram.setGlowColor(glowColor);
-        if (brightness != null) hologram.setBrightness(brightness);
-        if (chromaBackground != null) hologram.setChromaBackground(chromaBackground);
-        if (chromaGlow != null) hologram.setChromaGlow(chromaGlow);
-        if (displayRange != null) hologram.setDisplayRange(displayRange);
-        if (updateRange != null) hologram.setUpdateRange(updateRange);
-        if (updateInterval != null) hologram.setUpdateInterval(updateInterval);
-        // null = 不修改；空字符串 = 清除权限（hasPermission 视 null/空为无限制）
-        if (permission != null) hologram.setPermission(permission);
-        if (!flags.isEmpty()) hologram.addFlags(flags.toArray(new EnumFlag[0]));
 
         // 编辑事件（修改已生效，不可取消）
         Bukkit.getPluginManager().callEvent(new HologramEditEvent(hologram));

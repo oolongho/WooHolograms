@@ -2,10 +2,9 @@ package com.oolongho.holograms.command;
 
 import com.oolongho.holograms.WooHolograms;
 import com.oolongho.holograms.command.subcommand.*;
-import com.oolongho.holograms.gui.HologramListGui;
-import com.oolongho.holograms.gui.HologramListGui.SortType;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
+import com.oolongho.holograms.gui.GuiSession;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
@@ -15,15 +14,19 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import com.oolongho.holograms.storage.EditHistory;
+import com.oolongho.holograms.storage.YamlHologramStorage;
 import java.util.stream.Collectors;
 
 public class HologramCommand implements CommandExecutor, TabCompleter {
 
+    private final EditHistory history;
     private final WooHolograms plugin;
     private final Map<String, Subcommand> subcommandMap;
 
     public HologramCommand(WooHolograms plugin) {
         this.plugin = plugin;
+        this.history = plugin.getHologramManager().history();
         this.subcommandMap = new LinkedHashMap<>();
         registerSubcommands();
     }
@@ -58,6 +61,8 @@ public class HologramCommand implements CommandExecutor, TabCompleter {
         register(new OffsetCommand(plugin));
         register(new HeightCommand(plugin));
         register(new ReloadCommand(plugin));
+        for (String name : DisplayToolsCommand.NAMES) register(new DisplayToolsCommand(plugin, name));
+        for (String name : MaintenanceCommand.NAMES) register(new MaintenanceCommand(plugin, name, history));
         register(new SetPageCommand(plugin));
         register(new ConvertCommand(plugin));
         register(new GuiCommand(plugin));
@@ -73,13 +78,18 @@ public class HologramCommand implements CommandExecutor, TabCompleter {
         subcommandMap.put(subcommand.getName().toLowerCase(), subcommand);
     }
 
+    public boolean allowed(CommandSender sender, String name) {
+        var command = subcommandMap.get(name);
+        return command != null && command.hasPermission(sender);
+    }
+
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (args.length == 0) {
             if (sender instanceof Player) {
                 Player player = (Player) sender;
-                if (player.hasPermission("wooholograms.command.gui")) {
-                    plugin.getGuiManager().openGui(player, new HologramListGui(plugin, plugin.getGuiManager(), plugin.getChatInputManager(), 0, SortType.NAME, player));
+                if (allowed(player, "gui")) {
+                    new GuiSession(plugin, player).list();
                 } else {
                     plugin.getMessages().send(sender, "general.no-permission-cmd");
                 }
@@ -108,7 +118,19 @@ public class HologramCommand implements CommandExecutor, TabCompleter {
         }
 
         String[] subArgs = Arrays.copyOfRange(args, 1, args.length);
-        return subcommand.execute(sender, subArgs);
+        var target = subArgs.length == 0 ? null : plugin.getHologramManager().getHologram(subArgs[0]);
+        if (target == null || !target.isPersistent() || subcommand instanceof MaintenanceCommand
+                || subcommand instanceof ReloadCommand || !"wooholograms.edit".equals(subcommand.getPermission())) {
+            return subcommand.execute(sender, subArgs);
+        }
+        var storage = (YamlHologramStorage) plugin.getStorage();
+        String before = storage.snapshot(target);
+        long revision = target.revision();
+        boolean result = subcommand.execute(sender, subArgs);
+        if (!target.isDestroyed() && target.revision() != revision) {
+            history.remember(target.getName(), before, storage.snapshot(target), sender.getName(), "/wh " + subcommandName);
+        }
+        return result;
     }
 
     @Override
@@ -121,7 +143,7 @@ public class HologramCommand implements CommandExecutor, TabCompleter {
                     .collect(Collectors.toList());
         } else if (args.length > 1) {
             Subcommand subcommand = subcommandMap.get(args[0].toLowerCase());
-            if (subcommand != null) {
+            if (subcommand != null && subcommand.hasPermission(sender)) {
                 String[] subArgs = Arrays.copyOfRange(args, 1, args.length);
                 return subcommand.tabComplete(sender, subArgs);
             }

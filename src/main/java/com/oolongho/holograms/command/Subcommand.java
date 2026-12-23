@@ -70,7 +70,7 @@ public abstract class Subcommand {
     }
 
     public boolean hasPermission(CommandSender sender) {
-        return sender.hasPermission(commandPermission) || sender.hasPermission(permission) || sender.hasPermission("wooholograms.admin");
+        return sender.hasPermission(commandPermission) || permission != null && sender.hasPermission(permission) || sender.hasPermission("wooholograms.admin");
     }
 
     public abstract boolean execute(CommandSender sender, String[] args);

@@ -4,109 +4,73 @@ import com.oolongho.holograms.animation.TextAnimation;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
-/**
- * 自定义文本动画
- * 从配置文件加载的自定义动画
- *
- */
 public class CustomTextAnimation extends TextAnimation {
-
-    /**
-     * 动画帧列表
-     */
     private final List<String> frames;
+    private final int[] ends;
+    private final int loops;
+    private volatile long start;
 
-    /**
-     * 构造函数
-     *
-     * @param name 动画名称
-     * @param speed 动画速度
-     * @param pause 暂停时间
-     * @param frames 帧列表
-     */
     public CustomTextAnimation(String name, int speed, int pause, List<String> frames) {
         super(name, speed, pause);
-        this.frames = frames != null ? frames : new ArrayList<>();
+        this.frames = frames == null ? List.of() : List.copyOf(frames);
+        ends = null;
+        loops = 0;
     }
 
-    @Override
-    public String animate(String string, long step, String... args) {
-        if (frames.isEmpty()) {
-            return string;
+    public CustomTextAnimation(String name, AnimationSequence sequence) {
+        super(name, 1, sequence.pause());
+        frames = sequence.frames().stream().map(AnimationSequence.Frame::text).toList();
+        loops = sequence.loops();
+        int count = frames.size();
+        ends = new int[sequence.bounce() && count > 2 ? 2 * count - 2 : count];
+        int duration = 0;
+        for (int index = 0; index < ends.length; index++) {
+            duration += sequence.frames().get(frameIndex(index)).ticks();
+            ends[index] = duration;
         }
+    }
 
-        String[] precompiled = getPrecompiledFrames(string, args);
-        if (precompiled == null || precompiled.length == 0) return string;
-        int index = getCurrentStep(step, precompiled.length);
-        return precompiled[index];
+    public void startAt(long tick) { start = tick; }
+
+    private int frameIndex(int index) { return index < frames.size() ? index : frames.size() * 2 - index - 2; }
+
+    @Override
+    public String animate(String text, long step, String... args) {
+        return previewAt(text, Math.max(0, step - start), args);
+    }
+
+    public String previewAt(String text, long elapsed, String... args) {
+        if (frames.isEmpty()) return text;
+        String[] compiled = getPrecompiledFrames(text, args);
+        if (ends == null) return compiled[getCurrentStep(elapsed, compiled.length)];
+        int length = ends[ends.length - 1];
+        long cycle = (long) length + getPause();
+        if (loops > 0 && elapsed / cycle >= loops) return compiled[frameIndex(ends.length - 1)];
+        int tick = (int) Math.min(elapsed % cycle, length - 1L);
+        int found = Arrays.binarySearch(ends, tick + 1);
+        return compiled[frameIndex(found < 0 ? -found - 1 : found)];
     }
 
     @Override
     protected String[] precompile(String text, String... args) {
-        // 将 {text} 占位符替换后的结果缓存
-        String[] result = new String[frames.size()];
-        for (int i = 0; i < frames.size(); i++) {
-            String frame = frames.get(i);
-            if (frame.contains("{text}")) {
-                result[i] = frame.replace("{text}", text);
-            } else {
-                result[i] = frame;
-            }
-        }
-        return result;
+        return frames.stream().map(frame -> frame.replace("{text}", text)).toArray(String[]::new);
     }
 
-    /**
-     * 获取帧列表
-     *
-     * @return 帧列表
-     */
-    public List<String> getFrames() {
-        return frames;
-    }
+    public List<String> getFrames() { return frames; }
 
-    /**
-     * 从文件加载自定义动画
-     *
-     * @param file 配置文件
-     * @return 动画实例
-     * @throws IllegalArgumentException 如果配置无效
-     */
     public static CustomTextAnimation fromFile(File file) {
-        YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
-
-        // 获取动画名称（从文件名）
         String name = file.getName().replace(".yml", "");
-
-        // 获取配置
-        int speed = config.getInt("speed", 5);
-        if (speed <= 0) speed = 1;
-        int pause = config.getInt("pause", 0);
-        List<String> frames = config.getStringList("frames");
-
-        if (frames.isEmpty()) {
-            throw new IllegalArgumentException("动画 '" + name + "' 没有定义帧");
-        }
-
-        return new CustomTextAnimation(name, speed, pause, frames);
+        var animation = fromConfig(name, YamlConfiguration.loadConfiguration(file));
+        if (animation.frames.isEmpty()) throw new IllegalArgumentException("Empty animation " + name);
+        return animation;
     }
 
-    /**
-     * 从配置创建自定义动画
-     *
-     * @param name 动画名称
-     * @param config 配置
-     * @return 动画实例
-     */
     public static CustomTextAnimation fromConfig(String name, YamlConfiguration config) {
-        int speed = config.getInt("speed", 5);
-        if (speed <= 0) speed = 1;
-        int pause = config.getInt("pause", 0);
-        List<String> frames = config.getStringList("frames");
-
-        return new CustomTextAnimation(name, speed, pause, frames);
+        if (config.contains("keyframes") || config.getBoolean("bounce") || config.getInt("loops") > 0)
+            return new CustomTextAnimation(name, AnimationSequence.read(config));
+        return new CustomTextAnimation(name, Math.max(1, config.getInt("speed", 5)), config.getInt("pause"), config.getStringList("frames"));
     }
 }

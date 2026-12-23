@@ -53,6 +53,7 @@ public class ConvertCommand extends Subcommand {
         String source = args[0].toLowerCase();
         switch (source) {
             case "holographicdisplays", "hd" -> convertHolographicDisplays(sender);
+            case "decentholograms", "dh" -> convertDecentHolograms(sender);
             case "cmi" -> convertCMI(sender);
             case "fancyholograms", "fh" -> convertFancyHolograms(sender);
             default -> plugin.getMessages().send(sender, "convert.unknown-source", "source", args[0]);
@@ -64,6 +65,41 @@ public class ConvertCommand extends Subcommand {
      * 从 HolographicDisplays 2.x 导入全息图数据
      * HD 2.x 的数据存储在 plugins/HolographicDisplays/ 目录下的 YAML 文件中
      */
+    private void convertDecentHolograms(CommandSender sender) {
+        File directory = new File(plugin.getDataFolder().getParentFile(), "DecentHolograms/holograms");
+        File[] files = directory.listFiles(file -> file.isFile() && file.getName().endsWith(".yml"));
+        if (files == null || files.length == 0) {
+            plugin.getMessages().send(sender, "gui.convert.dh-not-found-hint");
+            return;
+        }
+        var storage = (com.oolongho.holograms.storage.YamlHologramStorage) plugin.getStorage();
+        var manager = plugin.getHologramManager();
+        int imported = 0, skipped = 0, failed = 0;
+        for (File file : files) {
+            String id = file.getName().substring(0, file.getName().length() - 4);
+            if (!manager.isValidName(id) || manager.exists(id) || storage.exists(id)) {
+                skipped++;
+                continue;
+            }
+            Hologram candidate = null;
+            try {
+                String raw = java.nio.file.Files.readString(file.toPath());
+                var yaml = storage.parse(raw);
+                if (!yaml.contains("pages")) throw new IllegalArgumentException("Missing pages");
+                candidate = storage.decode(id, raw);
+                if (candidate == null || candidate.getPages().stream().allMatch(HologramPage::isEmpty)
+                        || !manager.importHologram(candidate)) throw new IllegalArgumentException("Cannot import " + id);
+                imported++;
+            } catch (Exception failure) {
+                if (candidate != null && manager.getHologram(id) != candidate) candidate.destroy();
+                plugin.getLogger().warning(file.getName() + ": " + failure);
+                failed++;
+            }
+        }
+        plugin.getMessages().send(sender, "convert.hd-result", "imported", String.valueOf(imported),
+                "skipped", String.valueOf(skipped), "failed", String.valueOf(failed));
+    }
+
     private void convertHolographicDisplays(CommandSender sender) {
         File pluginsDir = plugin.getDataFolder().getParentFile();
         File hdDir = new File(pluginsDir, "HolographicDisplays");
@@ -598,7 +634,7 @@ public class ConvertCommand extends Subcommand {
     public List<String> tabComplete(CommandSender sender, String[] args) {
         if (args.length == 1) {
             String input = args[0].toLowerCase();
-            List<String> sources = Arrays.asList("holographicdisplays", "hd", "cmi", "fancyholograms", "fh");
+            List<String> sources = Arrays.asList("decentholograms", "dh", "holographicdisplays", "hd", "cmi", "fancyholograms", "fh");
             List<String> result = new ArrayList<>();
             for (String source : sources) {
                 if (source.startsWith(input)) {

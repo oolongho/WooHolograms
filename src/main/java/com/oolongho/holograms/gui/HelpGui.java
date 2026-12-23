@@ -8,14 +8,12 @@ import java.util.Arrays;
 public class HelpGui extends GuiScreen {
 
     private final WooHolograms plugin;
-    private final GuiManager guiManager;
-    private final ChatInputManager chatInputManager;
+    private final GuiSession ui;
 
-    public HelpGui(WooHolograms plugin, GuiManager guiManager, ChatInputManager chatInputManager) {
-        super("help", plugin.getMessages().get("gui.title-help"), 54);
-        this.plugin = plugin;
-        this.guiManager = guiManager;
-        this.chatInputManager = chatInputManager;
+    HelpGui(GuiSession ui) {
+        super("help", ui.plugin.getMessages().get("gui.title-help"), 54);
+        this.ui = ui;
+        this.plugin = ui.plugin;
         
         render();
     }
@@ -27,7 +25,7 @@ public class HelpGui extends GuiScreen {
                 .name(plugin.getMessages().getString("gui.help.back.name"))
                 .lore(plugin.getMessages().getLangConfig().getStringList("gui.help.back.lore"))
                 .onClick(context -> {
-                    guiManager.openGui(context.getPlayer(), new HologramListGui(plugin, guiManager, chatInputManager, 0));
+                    ui.run(ui::list);
                 })
                 .build());
 

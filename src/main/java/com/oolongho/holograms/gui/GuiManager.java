@@ -5,12 +5,12 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.InventoryHolder;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -22,13 +22,15 @@ import java.util.UUID;
 public class GuiManager implements Listener {
 
     private final WooHolograms plugin;
+    private final GuiEditService edits;
+
+    public GuiEditService edits() { return edits; }
     private final Map<UUID, GuiScreen> openGuis;
-    private final Map<UUID, GuiScreen> previousGuis;
 
     public GuiManager(WooHolograms plugin) {
         this.plugin = plugin;
-        this.openGuis = new HashMap<>();
-        this.previousGuis = new HashMap<>();
+        this.edits = new GuiEditService(plugin);
+        this.openGuis = new java.util.concurrent.ConcurrentHashMap<>();
         
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
     }
@@ -41,12 +43,8 @@ public class GuiManager implements Listener {
     public void openGui(Player player, GuiScreen gui) {
         UUID playerId = player.getUniqueId();
         
-        GuiScreen currentGui = openGuis.get(playerId);
-        if (currentGui != null) {
-            previousGuis.put(playerId, currentGui);
-        }
-        
         openGuis.put(playerId, gui);
+        plugin.getChatInputManager().cancelInput(player);
         gui.open(player);
     }
 
@@ -59,19 +57,6 @@ public class GuiManager implements Listener {
         GuiScreen gui = openGuis.remove(playerId);
         if (gui != null) {
             gui.close(player);
-        }
-    }
-
-    /**
-     * 返回上一个 GUI
-     * @param player 玩家
-     */
-    public void goBack(Player player) {
-        UUID playerId = player.getUniqueId();
-        GuiScreen previousGui = previousGuis.remove(playerId);
-        if (previousGui != null) {
-            openGuis.put(playerId, previousGui);
-            previousGui.open(player);
         }
     }
 
@@ -114,7 +99,14 @@ public class GuiManager implements Listener {
             int slot = event.getRawSlot();
             
             if (slot >= 0 && slot < gui.getSize()) {
-                gui.handleClick(player, slot, event.getClick());
+                var click = event.getClick();
+                if (click != ClickType.LEFT && click != ClickType.RIGHT
+                        && click != ClickType.SHIFT_LEFT && click != ClickType.SHIFT_RIGHT) return;
+                com.oolongho.holograms.util.SchedulerUtil.runTask(player, () -> {
+                    if (getCurrentGui(player) == gui && player.getOpenInventory().getTopInventory().getHolder() == gui) {
+                        gui.handleClick(player, slot, click);
+                    }
+                });
             }
         }
     }
@@ -132,20 +124,7 @@ public class GuiManager implements Listener {
         UUID playerId = player.getUniqueId();
         InventoryHolder holder = event.getInventory().getHolder();
 
-        if (holder instanceof GuiScreen) {
-            GuiScreen gui = (GuiScreen) holder;
-            
-            if (openGuis.get(playerId) == gui) {
-                openGuis.remove(playerId);
-            }
-
-            // 清理 previousGuis：只有当存储的 previousGui 就是当前关闭的 GUI 时才移除，
-            // 避免误删用户通过 goBack 存储的其他 previous GUI
-            GuiScreen previousGui = previousGuis.get(playerId);
-            if (previousGui == gui) {
-                previousGuis.remove(playerId);
-            }
-        }
+        if (holder instanceof GuiScreen gui) openGuis.remove(playerId, gui);
     }
 
     /**
@@ -180,7 +159,6 @@ public class GuiManager implements Listener {
     public void clearPlayerData(Player player) {
         UUID playerId = player.getUniqueId();
         openGuis.remove(playerId);
-        previousGuis.remove(playerId);
     }
 
     /**
@@ -196,6 +174,5 @@ public class GuiManager implements Listener {
      */
     public void clear() {
         openGuis.clear();
-        previousGuis.clear();
     }
 }

@@ -2,6 +2,9 @@ package com.oolongho.holograms.nms.renderer;
 
 import com.oolongho.holograms.nms.NmsHologramRenderer;
 import com.oolongho.holograms.nms.util.HologramPosition;
+import com.oolongho.holograms.nms.versions.EntityMetadataBuilder;
+import com.oolongho.holograms.nms.versions.EntityPacketsBuilder;
+import org.bukkit.entity.EntityType;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
@@ -38,6 +41,19 @@ public interface NmsClickableHologramRenderer extends NmsHologramRenderer {
         display(player, position, 1.0f, 1.0f);
     }
 
+    default void display(EntityPacketsBuilder.Batch batch, HologramPosition position, float width, float height) {
+        batch.add(EntityPacketsBuilder.create()
+                .withSpawnEntity(getEntityId(), EntityType.INTERACTION, position)
+                .withEntityMetadata(getEntityId(), EntityMetadataBuilder.create()
+                        .withInvisible()
+                        .withNoGravity()
+                        .withSilent()
+                        .withInteractionWidth(width)
+                        .withInteractionHeight(height)
+                        .withInteractionResponse(false)
+                        .toWatchableObjects()));
+    }
+
     /**
      * 移动可点击实体
      *
@@ -46,12 +62,20 @@ public interface NmsClickableHologramRenderer extends NmsHologramRenderer {
      */
     void move(Player player, HologramPosition position);
 
+    default void move(EntityPacketsBuilder.Batch batch, HologramPosition position) {
+        batch.add(EntityPacketsBuilder.create().withTeleportEntity(getEntityId(), position));
+    }
+
     /**
      * 隐藏可点击实体
      *
      * @param player 为其隐藏实体的玩家
      */
     void hide(Player player);
+
+    default void hide(EntityPacketsBuilder.Batch batch) {
+        batch.withRemoveEntity(getEntityId());
+    }
 
     /**
      * 获取可点击实体的 ID
@@ -108,6 +132,10 @@ public interface NmsClickableHologramRenderer extends NmsHologramRenderer {
     @Override
     default void destroy(Player player) {
         hide(player);
+    }
+
+    default void destroy(EntityPacketsBuilder.Batch batch) {
+        hide(batch);
     }
     
     /**

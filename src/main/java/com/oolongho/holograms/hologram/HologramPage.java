@@ -6,6 +6,7 @@ import com.oolongho.holograms.WooHolograms;
 import com.oolongho.holograms.action.Action;
 import com.oolongho.holograms.api.action.ClickType;
 import com.oolongho.holograms.hologram.HologramManager;
+import com.oolongho.holograms.nms.versions.EntityPacketsBuilder;
 import com.oolongho.holograms.nms.versions.renderer.PageTextRendererImpl;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -58,8 +59,8 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
     public HologramPage(Hologram parent, int index) {
         this.parent = parent;
         this.index = index;
-        this.lines = new ArrayList<>();
-        this.actions = new EnumMap<>(ClickType.class);
+        this.lines = new java.util.concurrent.CopyOnWriteArrayList<>();
+        this.actions = new ConcurrentHashMap<>();
         this.flags = ConcurrentHashMap.newKeySet();
     }
 
@@ -222,35 +223,15 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         }
 
         lines.add(index, line);
-
-        // 重建 PageTextRendererImpl（行结构变化，内部已销毁旧实体）
-        rebuildPageTextRenderer();
-
-        // 显示给当前观看者
-        if (parent != null) {
-            Set<Player> viewers = parent.getViewerPlayers(this.index);
-            for (Player player : viewers) {
-                if (player != null && player.isOnline()) {
-                    // 非 TEXT 行直接显示
-                    if (line.getType() != HologramType.TEXT) {
-                        line.show(player);
-                    }
-                }
-            }
-            // 重新渲染所有文本（rebuildPageTextRenderer 已销毁旧实体，只需 render）
-            if (pageTextRenderer != null) {
-                for (Player player : parent.getViewerPlayers(this.index)) {
-                    if (player != null && player.isOnline()) {
-                        pageTextRenderer.render(player, parent.getLocation());
-                        // rebuildPageTextRenderer 销毁了旧 Interaction，需重新显示
-                        showClickableEntities(player);
-                    }
-                }
-            }
-        }
-
-        realignLines();
+        linesChanged();
         return true;
+    }
+
+    private void linesChanged() {
+        if (parent.batching()) { parent.structureChanged(); return; }
+        parent.save();
+        onLoadComplete();
+        if (lines.size() <= 1) parent.showToNearby();
     }
 
     /**
@@ -278,36 +259,26 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
             return false;
         }
 
-        HologramType previousType = line.getType();
         line.setContent(content);
+        return true;
+    }
+
+    void contentChanged(HologramLine line, HologramType previousType) {
+        if (parent.batching()) { parent.structureChanged(); return; }
 
         if (line.getType() != previousType) {
-            // 类型变化，需要重建 PageTextRendererImpl
-            rebuildPageTextRenderer();
-            // 重新渲染整个页面给所有观看者
-            if (parent != null) {
-                for (Player player : parent.getViewerPlayers(this.index)) {
-                    if (player != null && player.isOnline()) {
-                        hideFromPlayer(player);
-                        showTo(player);
-                        // rebuildPageTextRenderer 销毁了旧 Interaction，需重新显示
-                        showClickableEntities(player);
-                    }
-                }
-            }
-            realignLines();
+            onLoadComplete();
         } else if (line.getType() == HologramType.TEXT) {
             // TEXT 行内容变化，更新 PageTextRendererImpl
             if (pageTextRenderer != null && parent != null) {
                 for (Player player : parent.getViewerPlayers(this.index)) {
                     if (player != null && player.isOnline()) {
                         pageTextRenderer.updateText(player);
+                        if (WooHolograms.getInstance().getConfig().getBoolean("interaction.auto-size")) pageTextRenderer.refreshInteractions(player);
                     }
                 }
             }
         }
-
-        return true;
     }
 
     /**
@@ -322,23 +293,8 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         }
 
         HologramLine line = lines.remove(index);
-        if (line != null) {
-            line.destroy();
-            // 重建 PageTextRendererImpl（行结构变化，内部已销毁旧实体）
-            rebuildPageTextRenderer();
-            // 重新渲染所有文本（rebuildPageTextRenderer 已销毁旧实体，只需 render）
-            if (pageTextRenderer != null && parent != null) {
-                for (Player player : parent.getViewerPlayers(this.index)) {
-                    if (player != null && player.isOnline()) {
-                        pageTextRenderer.render(player, parent.getLocation());
-                        // rebuildPageTextRenderer 销毁了旧 Interaction，需重新显示
-                        showClickableEntities(player);
-                    }
-                }
-            }
-            realignLines();
-        }
-
+        line.destroy();
+        linesChanged();
         return line;
     }
 
@@ -355,20 +311,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         }
 
         Collections.swap(lines, index1, index2);
-        rebuildPageTextRenderer();
-        realignLines();
-
-        // 重新渲染给所有观看者
-        if (parent != null) {
-            for (Player player : parent.getViewerPlayers(this.index)) {
-                if (player != null && player.isOnline()) {
-                    pageTextRenderer.render(player, parent.getLocation());
-                    // rebuildPageTextRenderer 销毁了旧 Interaction，需重新显示
-                    showClickableEntities(player);
-                }
-            }
-        }
-
+        linesChanged();
         return true;
     }
 
@@ -380,8 +323,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
             line.destroy();
         }
         lines.clear();
-        // 行结构变化，重建 PageTextRendererImpl
-        rebuildPageTextRenderer();
+        linesChanged();
     }
 
     /**
@@ -411,7 +353,11 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * - 非 TEXT 行打断主组连续性
      */
     public void realignLines() {
-        if (parent == null) {
+        realignLines(true);
+    }
+
+    private void realignLines(boolean moveText) {
+        if (parent == null || parent.getLocation() == null) {
             return;
         }
 
@@ -423,6 +369,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
             if (line.getType() == HologramType.TEXT) {
                 Location lineLocation = line.getLocation();
                 if (lineLocation != null) {
+                    lineLocation.setWorld(currentLocation.getWorld());
                     lineLocation.setX(currentLocation.getX() + line.getOffsetX());
                     lineLocation.setY(currentLocation.getY() + line.getOffsetY());
                     lineLocation.setZ(currentLocation.getZ() + line.getOffsetZ());
@@ -437,6 +384,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
                 // 非 TEXT 行：使用各自的偏移和高度，占据 Y 空间
                 Location lineLocation = line.getLocation();
                 if (lineLocation != null) {
+                    lineLocation.setWorld(currentLocation.getWorld());
                     lineLocation.setX(currentLocation.getX() + line.getOffsetX());
                     lineLocation.setY(currentLocation.getY() + line.getOffsetY());
                     lineLocation.setZ(currentLocation.getZ() + line.getOffsetZ());
@@ -454,7 +402,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         WooHolograms.getInstance().debug(() -> formatAlignLog(holoName, pageIdx, baseY, lineHeight));
 
         // 更新 PageTextRendererImpl 的实体位置（TextDisplay + Interaction）
-        if (pageTextRenderer != null) {
+        if (moveText && pageTextRenderer != null) {
             for (UUID uuid : getViewers()) {
                 Player p = Bukkit.getPlayer(uuid);
                 if (p == null) continue;
@@ -540,7 +488,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
                     if (parent != null) {
                         HologramManager manager = WooHolograms.getInstance().getHologramManager();
                         for (int id : pageTextRenderer.getEntityIds()) {
-                            manager.registerEntityId(id, parent);
+                            manager.registerEntityId(id, this, null);
                         }
                     }
                 }
@@ -553,6 +501,9 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * 重建 PageTextRendererImpl（在行结构变化时调用）
      */
     public void rebuildPageTextRenderer() {
+        invalidateDynamic();
+        if (pageTextRenderer == null && getViewers().isEmpty()) return;
+        for (var line : lines) line.clearInteraction();
         HologramManager manager = WooHolograms.getInstance().getHologramManager();
         if (pageTextRenderer != null) {
             // 先销毁旧渲染器的实体
@@ -572,7 +523,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         // 注册新实体ID
         if (parent != null) {
             for (int id : pageTextRenderer.getEntityIds()) {
-                manager.registerEntityId(id, parent);
+                manager.registerEntityId(id, this, null);
             }
         }
     }
@@ -581,6 +532,9 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * 显示此页给指定玩家（TEXT行通过PageTextRendererImpl，非TEXT行通过各自渲染器）
      */
     public void showTo(Player player) {
+        if (!parent.allowed(player) || !available(player)) return;
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+        batch.run(() -> {
         // TEXT 行通过 PageTextRendererImpl 渲染
         getPageTextRenderer().render(player, parent.getLocation());
 
@@ -590,6 +544,8 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
                 line.show(player);
             }
         }
+        });
+        batch.send();
     }
 
     /**
@@ -597,10 +553,13 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * TEXT 行通过 metadata update 更新，非 TEXT 行通过 hide+show 更新
      */
     public void updateDisplayProperties(Player player) {
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+        batch.run(() -> {
         // TEXT 行通过 PageTextRendererImpl 的 metadata update 更新
         PageTextRendererImpl renderer = getPageTextRenderer();
         if (renderer != null) {
             renderer.updateMetadata(player);
+            renderer.refreshInteractions(player);
         }
 
         // 非 TEXT 行通过 hide+show 更新（实体数量少，性能影响小）
@@ -608,14 +567,19 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
             if (line.getType() != HologramType.TEXT) {
                 line.hide(player);
                 line.show(player);
+                line.syncInteraction(player);
             }
         }
+        });
+        batch.send();
     }
 
     /**
      * 从指定玩家隐藏此页（TEXT行通过PageTextRendererImpl，非TEXT行通过各自渲染器）
      */
     public void hideFromPlayer(Player player) {
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+        batch.run(() -> {
         // TEXT 行通过 PageTextRendererImpl 销毁
         if (pageTextRenderer != null) {
             pageTextRenderer.destroy(player);
@@ -627,6 +591,8 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
                 line.hide(player);
             }
         }
+        });
+        batch.send();
     }
 
     /**
@@ -677,18 +643,22 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         }
 
         // TEXT 行通过 PageTextRendererImpl 更新
-        if (pageTextRenderer != null) {
-            for (Player player : players) {
-                pageTextRenderer.updateText(player);
-            }
+        for (Player player : players) {
+            EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+            batch.run(() -> {
+                if (pageTextRenderer != null) {
+                    pageTextRenderer.updateText(player);
+                }
+                for (HologramLine line : lines) {
+                    if (line.getType() != HologramType.TEXT) {
+                        line.update(player);
+                    }
+                }
+            });
+            batch.send();
         }
 
         // 非 TEXT 行通过各自的渲染器更新
-        for (HologramLine line : lines) {
-            if (line.getType() != HologramType.TEXT) {
-                line.update(players.toArray(new Player[0]));
-            }
-        }
     }
 
     /**
@@ -706,18 +676,22 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         }
 
         // TEXT 行动画通过 PageTextRendererImpl 更新
-        if (pageTextRenderer != null) {
-            for (Player player : players) {
-                pageTextRenderer.updateText(player);
-            }
+        for (Player player : players) {
+            EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+            batch.run(() -> {
+                if (pageTextRenderer != null) {
+                    pageTextRenderer.updateText(player);
+                }
+                for (HologramLine line : lines) {
+                    if (line.getType() != HologramType.TEXT) {
+                        line.updateAnimations(player);
+                    }
+                }
+            });
+            batch.send();
         }
 
         // 非 TEXT 行动画通过各自的渲染器更新
-        for (HologramLine line : lines) {
-            if (line.getType() != HologramType.TEXT) {
-                line.updateAnimations(players.toArray(new Player[0]));
-            }
-        }
     }
 
     /*
@@ -729,8 +703,39 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * 
      * @return 是否可点击
      */
+    private java.util.List<java.util.Map<?, ?>> conditions = java.util.List.of();
+
+    public void conditions(java.util.List<java.util.Map<?, ?>> rules) { conditions = rules; }
+    public java.util.List<java.util.Map<?, ?>> conditions() { return conditions; }
+    private String title = "";
+    private boolean rotating = true;
+    private boolean preferred;
+
+    public String title() { return title; }
+    public void title(String title) { this.title = title; }
+    public boolean rotating() { return rotating; }
+    public void rotating(boolean rotating) { this.rotating = rotating; }
+    public boolean preferred() { return preferred; }
+    public void preferred(boolean preferred) { this.preferred = preferred; }
+
+    public boolean available(Player player) {
+        return size() > 0 && com.oolongho.holograms.visibility.Conditions.matches(conditions, player);
+    }
+
+    private volatile Boolean dynamic;
+
+    void invalidateDynamic() { dynamic = null; }
+
+    public boolean dynamic() {
+        Boolean cached = dynamic;
+        if (cached != null) return cached;
+        boolean value = lines.stream().anyMatch(HologramLine::dynamic);
+        dynamic = value;
+        return value;
+    }
+
     public boolean isClickable() {
-        if (parent != null && parent.hasFlag(EnumFlag.DISABLE_ACTIONS)) {
+        if (hasFlag(EnumFlag.DISABLE_ACTIONS) || parent != null && (!parent.interaction().enabled() || parent.hasFlag(EnumFlag.DISABLE_ACTIONS))) {
             return false;
         }
         return hasActions();
@@ -762,13 +767,9 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * @param wasClickable 修改前的 isClickable 状态
      */
     public void onLineActionsChanged(boolean wasClickable) {
+        if (parent.batching()) { parent.structureChanged(); return; }
         boolean nowClickable = isClickable();
-        if (wasClickable != nowClickable) {
-            rebuildGroupsAndRerender();
-        }
-        if (parent != null) {
-            parent.onActionsChanged();
-        }
+        if (wasClickable != nowClickable) rebuildGroupsAndRerender();
     }
 
     /**
@@ -777,8 +778,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * X/Z 偏移变化会触发 TextGroup 分裂/合并，需要 rebuildGroups
      */
     public void onLineOffsetChanged() {
-        realignLines();
-        rebuildGroupsAndRerender();
+        onLoadComplete();
     }
 
     /**
@@ -789,12 +789,10 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void addAction(ClickType clickType, Action action) {
         boolean wasClickable = isClickable();
-        actions.computeIfAbsent(clickType, k -> new ArrayList<>()).add(action);
+        actions.computeIfAbsent(clickType, ignored -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(action);
+        parent.save();
         if (wasClickable != isClickable()) {
             rebuildGroupsAndRerender();
-        }
-        if (parent != null) {
-            parent.onActionsChanged();
         }
     }
 
@@ -855,11 +853,9 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
     public void clearActions(ClickType clickType) {
         boolean wasClickable = isClickable();
         actions.remove(clickType);
+        parent.save();
         if (wasClickable != isClickable()) {
             rebuildGroupsAndRerender();
-        }
-        if (parent != null) {
-            parent.onActionsChanged();
         }
     }
 
@@ -874,11 +870,9 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         if (actionList != null && index >= 0 && index < actionList.size()) {
             boolean wasClickable = isClickable();
             actionList.remove(index);
+            parent.save();
             if (wasClickable != isClickable()) {
                 rebuildGroupsAndRerender();
-            }
-            if (parent != null) {
-                parent.onActionsChanged();
             }
         }
     }
@@ -888,14 +882,19 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * 在 isClickable() 状态变化时调用，确保 Interaction 渲染器被正确创建或移除
      */
     private void rebuildGroupsAndRerender() {
+        if (parent.batching()) { parent.structureChanged(); return; }
         rebuildPageTextRenderer();
         if (pageTextRenderer != null && parent != null) {
             for (Player player : parent.getViewerPlayers(this.index)) {
-                if (player != null && player.isOnline()) {
-                    pageTextRenderer.render(player, parent.getLocation());
-                    // rebuildPageTextRenderer 销毁了旧 Interaction，需重新显示
+                com.oolongho.holograms.util.SchedulerUtil.onPlayer(player, () -> {
+                    if (!player.isOnline() || parent.getPage(player) != this) return;
+                    if (!parent.allowed(player) || !available(player)) {
+                        parent.hide(player);
+                        return;
+                    }
+                    showTo(player);
                     showClickableEntities(player);
-                }
+                });
             }
         }
     }
@@ -908,7 +907,8 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * 所以加载完所有行后需要统一重建分组，确保偏移行正确分裂。
      */
     public void onLoadComplete() {
-        realignLines();
+        if (parent.batching()) { parent.structureChanged(); return; }
+        realignLines(false);
         rebuildGroupsAndRerender();
     }
 
@@ -923,6 +923,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         List<Action> actionList = actions.get(clickType);
         if (actionList != null && index >= 0 && index < actionList.size()) {
             actionList.set(index, action);
+            parent.save();
         }
     }
 
@@ -1074,6 +1075,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
     public void showClickableEntities(Player player) {
         if (pageTextRenderer == null || !isClickable() || !isInteractionEnabled()) return;
         pageTextRenderer.showClickableEntities(player);
+        for (var line : lines) line.syncInteraction(player);
     }
 
     /**
@@ -1084,6 +1086,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
     public void hideClickableEntities(Player player) {
         if (pageTextRenderer == null) return;
         pageTextRenderer.hideClickableEntities(player);
+        for (var line : lines) line.hideInteraction(player);
     }
 
     /**
@@ -1094,6 +1097,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
     public void teleportClickableEntities(Player player) {
         if (pageTextRenderer == null || !isClickable() || !isInteractionEnabled()) return;
         pageTextRenderer.teleportClickableEntities(player);
+        for (var line : lines) line.syncInteraction(player);
     }
 
     /**
@@ -1126,7 +1130,10 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         if (flags != null) {
             for (EnumFlag flag : flags) {
                 if (flag != null) {
-                    this.flags.add(flag);
+                    if (this.flags.add(flag)) {
+                        if (flag == EnumFlag.DISABLE_ACTIONS) rebuildGroupsAndRerender();
+                        parent.save();
+                    }
                 }
             }
         }
@@ -1138,14 +1145,18 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      * @param flag 标志
      */
     public void removeFlag(EnumFlag flag) {
-        this.flags.remove(flag);
+        if (this.flags.remove(flag) && flag == EnumFlag.DISABLE_ACTIONS) rebuildGroupsAndRerender();
+        parent.save();
     }
 
     /**
      * 清除所有标志
      */
     public void clearFlags() {
+        boolean disabled = hasFlag(EnumFlag.DISABLE_ACTIONS);
         this.flags.clear();
+        if (disabled) rebuildGroupsAndRerender();
+        parent.save();
     }
 
     /**
@@ -1208,6 +1219,10 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
      */
     public HologramPage clone(Hologram parent, int index) {
         HologramPage page = new HologramPage(parent, index);
+        page.conditions = conditions;
+        page.title = title;
+        page.rotating = rotating;
+        page.preferred = preferred;
 
         // 克隆行
         for (HologramLine line : lines) {
@@ -1217,7 +1232,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         // 克隆动作
         for (Map.Entry<ClickType, List<Action>> entry : actions.entrySet()) {
             for (Action action : entry.getValue()) {
-                page.addAction(entry.getKey(), action);
+                page.addAction(entry.getKey(), Action.read(action.serialize()));
             }
         }
 
@@ -1249,6 +1264,7 @@ public class HologramPage implements com.oolongho.holograms.api.hologram.Hologra
         for (HologramLine line : lines) {
             line.destroy();
         }
+        parent.save();
         lines.clear();
         actions.clear();
         flags.clear();

@@ -23,6 +23,7 @@ public class HelpCommand extends Subcommand {
     public boolean execute(CommandSender sender, String[] args) {
         plugin.getMessages().send(sender, "cmd.help-header");
         for (Subcommand sub : subcommandMap.values()) {
+            if (!sub.hasPermission(sender)) continue;
             plugin.getMessages().send(sender, "cmd.help-line",
                     "usage", plugin.getMessages().getRaw(sub.getUsageKey()),
                     "description", plugin.getMessages().getRaw(sub.getDescriptionKey()));

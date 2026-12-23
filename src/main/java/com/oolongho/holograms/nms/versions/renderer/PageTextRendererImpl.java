@@ -81,7 +81,7 @@ public class PageTextRendererImpl {
 
     private final HologramPage page;
     private final EntityIdGenerator entityIdGenerator;
-    private List<TextGroup> textGroups = new ArrayList<>();
+    private volatile List<TextGroup> textGroups = List.of();
     private volatile boolean destroyed = false;
 
     private float currentYaw = 0.0f;
@@ -110,16 +110,25 @@ public class PageTextRendererImpl {
         if (group.lines.isEmpty()) return null;
         Hologram hologram = page.getParent();
         if (hologram == null) return null;
-        float scaleX = hologram.getScaleX();
-        float scaleY = hologram.getScaleY();
+        HologramLine first = group.lines.getFirst();
+        float scaleX = first.getScaleX() == null ? hologram.getScaleX() : first.getScaleX();
+        float scaleY = first.getScaleY() == null ? hologram.getScaleY() : first.getScaleY();
         if (scaleX <= 0 || scaleY <= 0) return null;
-        Location firstLine = group.lines.get(0).getLocation();
-        if (firstLine == null) return null;
-        double lineHeight = hologram.getLineHeight();
-        float width = 1.0f * scaleX;
-        float height = (float) (group.lines.size() * lineHeight * scaleY * INTERACTION_HEIGHT_RATIO);
-        double interactionY = firstLine.getY() + INTERACTION_VERTICAL_SHIFT;
-        return new InteractionBounds(firstLine.getX(), interactionY, firstLine.getZ(), width, height);
+        Location location = first.getLocation();
+        if (location == null) return null;
+        var config = WooHolograms.getInstance().getConfig();
+        float width = (float) config.getDouble("interaction.width", 1) * scaleX;
+        if (config.getBoolean("interaction.auto-size", false)) {
+            for (HologramLine line : group.lines) width = Math.max(width,
+                    Math.min(hologram.getLineWidth(), ColorUtil.getPlainTextLength(line.getContent()) * 6) * 0.025f * scaleX);
+        }
+        float height = (float) (group.lines.size() * hologram.getLineHeight() * scaleY);
+        location.add(first.getTranslationX() == null ? hologram.getTranslationX() : first.getTranslationX(),
+                first.getTranslationY() == null ? hologram.getTranslationY() : first.getTranslationY(),
+                first.getTranslationZ() == null ? hologram.getTranslationZ() : first.getTranslationZ());
+        return new InteractionBounds(location.getX() + (config.getDouble("interaction.offset-x") + hologram.interaction().dimension("x", 0)),
+                location.getY() + (config.getDouble("interaction.offset-y") + hologram.interaction().dimension("y", 0)), location.getZ() + (config.getDouble("interaction.offset-z") + hologram.interaction().dimension("z", 0)),
+                hologram.interaction().dimension("width", Math.max(0.01f, width)), hologram.interaction().dimension("height", Math.max(0.01f, height)));
     }
 
     /**
@@ -150,75 +159,74 @@ public class PageTextRendererImpl {
             }
         }
 
-        textGroups.clear();
+        List<TextGroup> nextGroups = new ArrayList<>();
         lastTextPerPlayerGroup.clear();
 
-        boolean clickable = page.isClickable();
-        // 主组：所有 X/Z 偏移为零的行合并到此（偏移行分裂后不重置主组）
-        TextGroup mainGroup = null;
-        // 当前偏移组：连续相同 X/Z 偏移的行
-        List<HologramLine> offsetGroupLines = new ArrayList<>();
-        double currentOffsetX = 0;
-        double currentOffsetZ = 0;
-        boolean offsetGroupStarted = false;
-
+        boolean clickable = page.isClickable() && WooHolograms.getInstance().getConfigManager().isInteractionEnabled();
+        String mode = WooHolograms.getInstance().getConfig().getString("render.mode", "AUTO");
+        List<HologramLine> current = new ArrayList<>();
         for (HologramLine line : page.getLines()) {
-            if (line.getType() == HologramType.TEXT) {
-                boolean hasXZOffset = line.getOffsetX() != 0.0 || line.getOffsetZ() != 0.0;
-
-                if (!hasXZOffset) {
-                    // X/Z 偏移为零：提交当前偏移组，合并到主组
-                    if (offsetGroupStarted) {
-                        textGroups.add(createTextGroup(new ArrayList<>(offsetGroupLines), clickable));
-                        offsetGroupLines.clear();
-                        offsetGroupStarted = false;
-                    }
-                    if (mainGroup == null) {
-                        mainGroup = createTextGroup(new ArrayList<>(), clickable);
-                        textGroups.add(mainGroup);
-                    }
-                    mainGroup.lines.add(line);
-                } else {
-                    // X/Z 偏移非零：开始/继续偏移组
-                    if (!offsetGroupStarted) {
-                        offsetGroupLines.add(line);
-                        currentOffsetX = line.getOffsetX();
-                        currentOffsetZ = line.getOffsetZ();
-                        offsetGroupStarted = true;
-                    } else if (line.getOffsetX() != currentOffsetX || line.getOffsetZ() != currentOffsetZ) {
-                        // X/Z 偏移变化，提交当前偏移组并开启新偏移组
-                        textGroups.add(createTextGroup(new ArrayList<>(offsetGroupLines), clickable));
-                        offsetGroupLines.clear();
-                        offsetGroupLines.add(line);
-                        currentOffsetX = line.getOffsetX();
-                        currentOffsetZ = line.getOffsetZ();
-                    } else {
-                        // 偏移相同，加入当前偏移组
-                        offsetGroupLines.add(line);
-                    }
-                }
-            } else {
-                // 非 TEXT 行：提交当前偏移组，重置主组（非 TEXT 行打断主组连续性）
-                if (offsetGroupStarted) {
-                    textGroups.add(createTextGroup(new ArrayList<>(offsetGroupLines), clickable));
-                    offsetGroupLines.clear();
-                    offsetGroupStarted = false;
-                }
-                mainGroup = null;
+            boolean text = line.getType() == HologramType.TEXT;
+            if (!current.isEmpty() && (!text || !compatible(current.getLast(), line, mode))) {
+                nextGroups.add(createTextGroup(List.copyOf(current), clickable));
+                current.clear();
             }
+            if (text) current.add(line);
         }
-        // 处理末尾的偏移组
-        if (offsetGroupStarted) {
-            textGroups.add(createTextGroup(new ArrayList<>(offsetGroupLines), clickable));
-        }
-
-        // 分组重建：输出最终分组结果
+        if (!current.isEmpty()) nextGroups.add(createTextGroup(List.copyOf(current), clickable));
+        textGroups = List.copyOf(nextGroups);
         WooHolograms.getInstance().debug(() -> formatGroupsLog());
     }
 
     /**
      * 格式化分组 debug 日志
      */
+    private boolean compatible(HologramLine before, HologramLine after, String mode) {
+        if ("PRECISE".equalsIgnoreCase(mode) || before.getOffsetX() != after.getOffsetX()
+                || before.getOffsetZ() != after.getOffsetZ() || before.getOffsetY() != after.getOffsetY()
+                || !Objects.equals(before.getPermission(), after.getPermission()) || before.isEnabled() != after.isEnabled()
+                || before.conditional() || after.conditional()) return false;
+        if (before.moveDuration() != after.moveDuration()) return false;
+        return "COMPACT".equalsIgnoreCase(mode) || Objects.equals(before.getScaleX(), after.getScaleX())
+                && Objects.equals(before.getScaleY(), after.getScaleY()) && Objects.equals(before.getScaleZ(), after.getScaleZ())
+                && Objects.equals(before.getTranslationX(), after.getTranslationX())
+                && Objects.equals(before.getTranslationY(), after.getTranslationY())
+                && Objects.equals(before.getTranslationZ(), after.getTranslationZ())
+                && Objects.equals(before.getShadowRadius(), after.getShadowRadius())
+                && Objects.equals(before.getShadowStrength(), after.getShadowStrength())
+                && Objects.equals(before.getGlowColor(), after.getGlowColor())
+                && Objects.equals(before.getBrightness(), after.getBrightness())
+                && before.isChromaGlow() == after.isChromaGlow() && before.isChromaBackground() == after.isChromaBackground()
+                && before.getBillboard() == after.getBillboard()
+                && Objects.equals(before.getCustomPitch(), after.getCustomPitch())
+                && Objects.equals(before.getCustomYaw(), after.getCustomYaw());
+    }
+
+    private boolean allowed(TextGroup group, Player player) {
+        for (HologramLine line : group.lines) if (!line.isEnabled() || !line.canShow(player)) return false;
+        return true;
+    }
+
+    public boolean shown(Player player, int entityId) {
+        Map<Integer, String> visible = lastTextPerPlayerGroup.get(player.getUniqueId());
+        if (visible == null) return false;
+        for (int index = 0; index < textGroups.size(); index++) {
+            TextGroup group = textGroups.get(index);
+            if (entityId == group.frontEntityId || currentDoubleSided && entityId == group.backEntityId
+                    || entityId == group.interactionEntityId()) return visible.containsKey(index);
+        }
+        return false;
+    }
+
+    public boolean needsRefresh(Player player) {
+        Map<Integer, String> previous = lastTextPerPlayerGroup.get(player.getUniqueId());
+        if (previous == null) return !textGroups.isEmpty();
+        for (int index = 0; index < textGroups.size(); index++) {
+            if (previous.containsKey(index) != allowed(textGroups.get(index), player)) return true;
+        }
+        return false;
+    }
+
     private String formatGroupsLog() {
         StringBuilder sb = new StringBuilder();
         sb.append(String.format("[Debug.group] rebuild, hologram=%s, page=%d, groupCount=%d, clickable=%s",
@@ -252,7 +260,7 @@ public class PageTextRendererImpl {
         NmsClickableHologramRenderer interactionRenderer = clickable
                 ? WooHolograms.getInstance().getRendererFactory().createClickableRenderer()
                 : null;
-        int debugBoxId = (clickable && WooHolograms.getInstance().getConfigManager().isDebug())
+        int debugBoxId = (clickable && (WooHolograms.getInstance().getConfigManager().isDebug() || page.getParent().interaction().flag("debug", WooHolograms.getInstance().getConfig().getBoolean("interaction.debug-boxes"))))
                 ? entityIdGenerator.getFreeEntityId()
                 : -1;
         return new TextGroup(frontId, backId, interactionRenderer, debugBoxId, lines);
@@ -290,10 +298,12 @@ public class PageTextRendererImpl {
         this.currentPitch = pitch;
         this.currentDoubleSided = doubleSided;
 
-        Map<Integer, String> playerGroupTexts = new HashMap<>();
+        Map<Integer, String> playerGroupTexts = new ConcurrentHashMap<>();
+        EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create();
 
         for (int gi = 0; gi < textGroups.size(); gi++) {
             TextGroup group = textGroups.get(gi);
+            if (!allowed(group, player)) continue;
 
             // 收集该组所有TEXT行的文本（raw：占位符/动画已解析，颜色语法保留，由渲染层统一处理）
             List<String> textLines = new ArrayList<>();
@@ -311,7 +321,7 @@ public class PageTextRendererImpl {
                     .withInvisible()
                     .withNoGravity()
                     .withTextDisplayText(textLines)
-                    .withBillboard(billboard)
+                    .withBillboard(group.lines.getFirst().getBillboard() == null ? billboard : group.lines.getFirst().getBillboard())
                     .withTextAlignment(alignment)
                     .withTextBackgroundColor(backgroundColor)
                     .withTextLineWidth(lineWidth)
@@ -319,21 +329,24 @@ public class PageTextRendererImpl {
 
             List<SynchedEntityData.DataItem<?>> metadata = metadataBuilder.toWatchableObjects();
 
-            EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create()
-                    .withSpawnEntity(group.frontEntityId, org.bukkit.entity.EntityType.TEXT_DISPLAY,
+            HologramLine first = group.lines.getFirst();
+            float groupYaw = first.getCustomYaw() == null ? yaw : first.getCustomYaw();
+            float groupPitch = first.getCustomPitch() == null ? pitch : first.getCustomPitch();
+            packetsBuilder.withSpawnEntity(group.frontEntityId, org.bukkit.entity.EntityType.TEXT_DISPLAY,
                             new HologramPosition(groupLocation.getX(), groupLocation.getY(), groupLocation.getZ()),
-                            yaw, pitch)
+                            groupYaw, groupPitch)
                     .withEntityMetadata(group.frontEntityId, metadata);
 
             if (doubleSided) {
                 packetsBuilder.withSpawnEntity(group.backEntityId, org.bukkit.entity.EntityType.TEXT_DISPLAY,
                                 new HologramPosition(groupLocation.getX(), groupLocation.getY(), groupLocation.getZ()),
-                                yaw + 180.0f, pitch)
+                                groupYaw + 180.0f, groupPitch)
                         .withEntityMetadata(group.backEntityId, metadata);
             }
 
-            packetsBuilder.sendTo(player);
         }
+
+        packetsBuilder.sendTo(player);
 
         lastTextPerPlayerGroup.put(player.getUniqueId(), playerGroupTexts);
 
@@ -352,20 +365,19 @@ public class PageTextRendererImpl {
         Hologram hologram = page.getParent();
         if (hologram == null) return;
 
-        Billboard billboard = hologram.getBillboard();
         boolean doubleSided = hologram.isDoubleSided();
-        TextAlignment alignment = hologram.getAlignment();
         int backgroundColor = (hologram.getBackgroundAlpha() << 24) | hologram.getBackgroundColor();
-        int lineWidth = hologram.getLineWidth();
 
         // 计算 Chroma 颜色（基于系统时间）
         long chromaStep = System.currentTimeMillis() / 50; // 每50ms一步
 
-        Map<Integer, String> playerGroupTexts = lastTextPerPlayerGroup.computeIfAbsent(
-                player.getUniqueId(), k -> new HashMap<>());
+        Map<Integer, String> playerGroupTexts = lastTextPerPlayerGroup.get(player.getUniqueId());
+        if (playerGroupTexts == null) return;
+        EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create();
 
         for (int gi = 0; gi < textGroups.size(); gi++) {
             TextGroup group = textGroups.get(gi);
+            if (!playerGroupTexts.containsKey(gi) || !allowed(group, player)) continue;
 
             // 检查该组是否有 Chroma 效果
             boolean groupChromaBg = false;
@@ -396,32 +408,24 @@ public class PageTextRendererImpl {
                 effectiveBgColor = (backgroundColor & 0xFF000000) | chromaRgb; // 保留原 alpha
             }
 
-            EntityMetadataBuilder metadataBuilder = EntityMetadataBuilder.create()
-                    .withInvisible()
-                    .withNoGravity()
-                    .withTextDisplayText(textLines)
-                    .withBillboard(billboard)
-                    .withTextAlignment(alignment)
-                    .withTextBackgroundColor(effectiveBgColor)
-                    .withTextLineWidth(lineWidth)
-                    .withDisplayProperties(group.lines, hologram, groupChromaGlow);
-
-            // Chroma 发光色：覆盖 glowColor（withGlowColor 内部自动启用发光标志）
+            EntityMetadataBuilder metadataBuilder = EntityMetadataBuilder.create();
+            if (textChanged) metadataBuilder.withTextDisplayText(textLines);
+            if (groupChromaBg) metadataBuilder.withTextBackgroundColor(effectiveBgColor);
+            if (groupChromaGlow) metadataBuilder.withInvisible();
             if (groupChromaGlow) {
                 metadataBuilder.withGlowColor(ColorUtil.chromaColor(chromaStep));
             }
 
             List<SynchedEntityData.DataItem<?>> metadata = metadataBuilder.toWatchableObjects();
 
-            EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create()
-                    .withEntityMetadata(group.frontEntityId, metadata);
+            packetsBuilder.withEntityMetadata(group.frontEntityId, metadata);
 
             if (doubleSided) {
                 packetsBuilder.withEntityMetadata(group.backEntityId, metadata);
             }
 
-            packetsBuilder.sendTo(player);
         }
+        packetsBuilder.sendTo(player);
     }
 
     /**
@@ -439,9 +443,12 @@ public class PageTextRendererImpl {
         TextAlignment alignment = hologram.getAlignment();
         int backgroundColor = (hologram.getBackgroundAlpha() << 24) | hologram.getBackgroundColor();
         int lineWidth = hologram.getLineWidth();
+        EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create();
 
         for (int gi = 0; gi < textGroups.size(); gi++) {
             TextGroup group = textGroups.get(gi);
+            Map<Integer, String> rendered = lastTextPerPlayerGroup.get(player.getUniqueId());
+            if (rendered == null || !rendered.containsKey(gi) || !allowed(group, player)) continue;
 
             List<String> textLines = new ArrayList<>();
             for (HologramLine line : group.lines) {
@@ -452,7 +459,7 @@ public class PageTextRendererImpl {
                     .withInvisible()
                     .withNoGravity()
                     .withTextDisplayText(textLines)
-                    .withBillboard(billboard)
+                    .withBillboard(group.lines.getFirst().getBillboard() == null ? billboard : group.lines.getFirst().getBillboard())
                     .withTextAlignment(alignment)
                     .withTextBackgroundColor(backgroundColor)
                     .withTextLineWidth(lineWidth)
@@ -460,15 +467,14 @@ public class PageTextRendererImpl {
 
             List<SynchedEntityData.DataItem<?>> metadata = metadataBuilder.toWatchableObjects();
 
-            EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create()
-                    .withEntityMetadata(group.frontEntityId, metadata);
+            packetsBuilder.withEntityMetadata(group.frontEntityId, metadata);
 
             if (doubleSided) {
                 packetsBuilder.withEntityMetadata(group.backEntityId, metadata);
             }
 
-            packetsBuilder.sendTo(player);
         }
+        packetsBuilder.sendTo(player);
     }
 
     /**
@@ -479,6 +485,7 @@ public class PageTextRendererImpl {
         for (TextGroup group : textGroups) {
             packetsBuilder.withRemoveEntity(group.frontEntityId);
             packetsBuilder.withRemoveEntity(group.backEntityId);
+            if (group.debugBoxEntityId != -1) packetsBuilder.withRemoveEntity(group.debugBoxEntityId);
             if (group.interactionEntityId() != -1) {
                 packetsBuilder.withRemoveEntity(group.interactionEntityId());
             }
@@ -502,18 +509,22 @@ public class PageTextRendererImpl {
         if (destroyed) return;
 
         for (TextGroup group : textGroups) {
-            Location groupLocation = group.lines.get(0).getLocation();
+            HologramLine first = group.lines.getFirst();
+            if (!allowed(group, player)) continue;
+            float groupYaw = first.getCustomYaw() == null ? currentYaw : first.getCustomYaw();
+            float groupPitch = first.getCustomPitch() == null ? currentPitch : first.getCustomPitch();
+            Location groupLocation = first.getLocation();
             if (groupLocation == null) continue;
 
             EntityPacketsBuilder packetsBuilder = EntityPacketsBuilder.create()
                     .withTeleportEntity(group.frontEntityId, new HologramPosition(
                             groupLocation.getX(), groupLocation.getY(), groupLocation.getZ(),
-                            currentYaw, currentPitch));
+                            groupYaw, groupPitch));
 
             if (currentDoubleSided) {
                 packetsBuilder.withTeleportEntity(group.backEntityId, new HologramPosition(
                         groupLocation.getX(), groupLocation.getY(), groupLocation.getZ(),
-                        currentYaw + 180.0f, currentPitch));
+                        groupYaw + 180.0f, groupPitch));
             }
 
             packetsBuilder.sendTo(player);
@@ -568,11 +579,12 @@ public class PageTextRendererImpl {
                 }
                 Hologram hologram = page.getParent();
                 double lineHeight = hologram != null ? hologram.getLineHeight() : 0.25;
-                float scaleY = hologram != null ? hologram.getScaleY() : 1.0f;
+                float scaleY = group.lines.getFirst().getScaleY() != null ? group.lines.getFirst().getScaleY()
+                        : hologram != null ? hologram.getScaleY() : 1.0f;
                 int lineIndex;
                 if (isInteraction) {
                     // Interaction: 每行判定高度 = lineHeight × scaleY × INTERACTION_HEIGHT_RATIO（与 height 计算一致）
-                    double effectiveLineHeight = lineHeight * scaleY * INTERACTION_HEIGHT_RATIO;
+                    double effectiveLineHeight = hologram.interaction().dimension("height", (float) (group.lines.size() * lineHeight * scaleY)) / group.lines.size();
                     if (effectiveLineHeight <= 0) {
                         return group.lines.get(0); // 退化保护
                     }
@@ -696,12 +708,14 @@ public class PageTextRendererImpl {
     public void showClickableEntities(Player player) {
         if (destroyed) return;
         final String playerName = player.getName();
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
         for (int gi = 0; gi < textGroups.size(); gi++) {
             TextGroup group = textGroups.get(gi);
+            if (!allowed(group, player)) continue;
             if (group.interactionRenderer == null) continue;
             InteractionBounds bounds = computeInteractionBounds(group);
             if (bounds == null) continue;
-            group.interactionRenderer.display(player,
+            group.interactionRenderer.display(batch,
                     new HologramPosition(bounds.x(), bounds.y(), bounds.z()),
                     bounds.width(), bounds.height());
 
@@ -714,9 +728,10 @@ public class PageTextRendererImpl {
                     bounds.x(), bounds.y(), bounds.z(), bounds.width(), bounds.height()));
 
             if (group.debugBoxEntityId != -1) {
-                spawnDebugBox(player, group, bounds);
+                spawnDebugBox(batch, group, bounds);
             }
         }
+        batch.send();
     }
 
     /**
@@ -729,10 +744,10 @@ public class PageTextRendererImpl {
      *   - X/Z 方向平移 -width/2，让方块从 [x, x+width] 变为 [x-width/2, x+width/2]
      *   - Y 方向不平移（方块默认从 y 向上渲染到 y+height，与 Interaction AABB [y, y+height] 一致）
      */
-    private void spawnDebugBox(Player player, TextGroup group, InteractionBounds bounds) {
+    private EntityPacketsBuilder debugBoxPackets(TextGroup group, InteractionBounds bounds) {
         float w = bounds.width();
         float h = bounds.height();
-        EntityPacketsBuilder.create()
+        return EntityPacketsBuilder.create()
                 .withSpawnEntity(group.debugBoxEntityId, org.bukkit.entity.EntityType.BLOCK_DISPLAY,
                         new HologramPosition(bounds.x(), bounds.y(), bounds.z()),
                         0f, 0f)
@@ -743,45 +758,69 @@ public class PageTextRendererImpl {
                         .withScale(w, h, w)
                         .withTranslation(-w / 2.0, 0, -w / 2.0)
                         .withBillboard(Billboard.FIXED_ANGLE)
-                        .toWatchableObjects())
-                .sendTo(player);
+                        .toWatchableObjects());
+    }
+
+    private void spawnDebugBox(EntityPacketsBuilder.Batch batch, TextGroup group, InteractionBounds bounds) {
+        batch.add(debugBoxPackets(group, bounds));
     }
 
     /**
      * 传送所有 TextGroup 的 Interaction 实体（及调试框）
      * 位置与 showClickableEntities 保持一致
      */
-    public void teleportClickableEntities(Player player) {
-        if (destroyed) return;
+    public void refreshInteractions(Player player) {
+        if (destroyed || !page.isClickable()) return;
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
         for (TextGroup group : textGroups) {
-            if (group.interactionRenderer == null) continue;
+            if (group.interactionRenderer == null || !allowed(group, player)) continue;
             InteractionBounds bounds = computeInteractionBounds(group);
             if (bounds == null) continue;
-            group.interactionRenderer.move(player,
+            int id = group.interactionEntityId();
+            var position = new HologramPosition(bounds.x(), bounds.y(), bounds.z());
+            batch.add(EntityPacketsBuilder.create().withTeleportEntity(id, position)
+                    .withEntityMetadata(id, EntityMetadataBuilder.create().withInteractionWidth(bounds.width())
+                            .withInteractionHeight(bounds.height()).toWatchableObjects()));
+            if (group.debugBoxEntityId != -1) {
+                batch.withRemoveEntity(group.debugBoxEntityId);
+                spawnDebugBox(batch, group, bounds);
+            }
+        }
+        batch.send();
+    }
+
+    public void teleportClickableEntities(Player player) {
+        if (destroyed) return;
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
+        for (TextGroup group : textGroups) {
+            if (group.interactionRenderer == null || !allowed(group, player)) continue;
+            InteractionBounds bounds = computeInteractionBounds(group);
+            if (bounds == null) continue;
+            group.interactionRenderer.move(batch,
                     new HologramPosition(bounds.x(), bounds.y(), bounds.z()));
 
             if (group.debugBoxEntityId != -1) {
-                EntityPacketsBuilder.create()
+                batch.add(EntityPacketsBuilder.create()
                         .withTeleportEntity(group.debugBoxEntityId,
-                                new HologramPosition(bounds.x(), bounds.y(), bounds.z()))
-                        .sendTo(player);
+                                new HologramPosition(bounds.x(), bounds.y(), bounds.z())));
             }
         }
+        batch.send();
     }
 
     /**
      * 隐藏所有 TextGroup 的 Interaction 实体及调试框（指定玩家）
      */
     public void hideClickableEntities(Player player) {
+        EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(player);
         for (TextGroup group : textGroups) {
             if (group.interactionRenderer == null) continue;
-            group.interactionRenderer.destroy(player);
+            group.interactionRenderer.destroy(batch);
             if (group.debugBoxEntityId != -1) {
-                EntityPacketsBuilder.create()
-                        .withRemoveEntity(group.debugBoxEntityId)
-                        .sendTo(player);
+                batch.withRemoveEntity(group.debugBoxEntityId);
             }
         }
+        batch.send();
     }
 
     /**
@@ -797,11 +836,16 @@ public class PageTextRendererImpl {
         }
         for (TextGroup group : textGroups) {
             if (group.interactionRenderer == null) continue;
-            int interactionId = group.interactionEntityId();
-            manager.unregisterEntityId(interactionId);
-            for (Player viewer : viewers) {
-                group.interactionRenderer.destroy(viewer);
+            manager.unregisterEntityId(group.interactionEntityId());
+        }
+        for (Player viewer : viewers) {
+            EntityPacketsBuilder.Batch batch = EntityPacketsBuilder.batch(viewer);
+            for (TextGroup group : textGroups) {
+                if (group.interactionRenderer == null) continue;
+                group.interactionRenderer.destroy(batch);
+                if (group.debugBoxEntityId != -1) batch.withRemoveEntity(group.debugBoxEntityId);
             }
+            batch.send();
         }
     }
 

@@ -4,7 +4,8 @@ import com.oolongho.holograms.util.ColorUtil;
 import com.oolongho.holograms.util.TextUtil;
 
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 
 /**
  * 文本动画抽象类
@@ -17,7 +18,10 @@ public abstract class TextAnimation extends Animation implements com.oolongho.ho
     /**
      * 预编译帧缓存：key 为 text+args 组合，value 为帧数组
      */
-    private final Map<String, String[]> precompiledFrames = new ConcurrentHashMap<>();
+    private record FrameKey(String text, List<String> args) {}
+    private final Map<FrameKey, String[]> precompiledFrames = new LinkedHashMap<>(32, 0.75f, true);
+    private int cachedCharacters;
+    private static final int MAX_CHARACTERS = 262144;
 
     /**
      * 构造函数
@@ -52,18 +56,6 @@ public abstract class TextAnimation extends Animation implements com.oolongho.ho
      */
     public abstract String animate(String string, long step, String... args);
 
-    /**
-     * 生成缓存键
-     * 同一动画实例可被不同标签复用，相同文本搭配不同 args 需要独立缓存
-     *
-     * @param text 文本
-     * @param args 动画参数
-     * @return 缓存键
-     */
-    private String cacheKey(String text, String... args) {
-        if (args == null || args.length == 0) return text;
-        return text + "|" + String.join(",", args);
-    }
 
     /**
      * 预编译动画帧
@@ -84,14 +76,41 @@ public abstract class TextAnimation extends Animation implements com.oolongho.ho
      * @return 预编译的帧数组
      */
     public String[] getPrecompiledFrames(String text, String... args) {
-        String key = cacheKey(text, args);
-        return precompiledFrames.computeIfAbsent(key, k -> precompile(text, args));
+        FrameKey key = new FrameKey(text, args == null ? List.of() : List.of(args));
+        synchronized (this) {
+            String[] cached = precompiledFrames.get(key);
+            if (cached != null) return cached;
+        }
+        String[] frames = precompile(text, args);
+        if (frames == null || frames.length == 0) return frames;
+        int weight = weight(frames);
+        if (weight > MAX_CHARACTERS / 4) return frames;
+        synchronized (this) {
+            if (precompiledFrames.putIfAbsent(key, frames) == null) cachedCharacters += weight;
+            while (cachedCharacters > MAX_CHARACTERS || precompiledFrames.size() > 256) {
+                var iterator = precompiledFrames.values().iterator();
+                cachedCharacters -= weight(iterator.next());
+                iterator.remove();
+            }
+        }
+        return frames;
+    }
+
+    private static int weight(String[] frames) {
+        int total = frames.length;
+        for (String frame : frames) total += frame.length();
+        return total;
+    }
+
+    public synchronized int cachedTemplates() {
+        return precompiledFrames.size();
     }
 
     /**
      * 清除预编译缓存
      */
-    public void clearPrecompiled() {
+    public synchronized void clearPrecompiled() {
+        cachedCharacters = 0;
         precompiledFrames.clear();
     }
 

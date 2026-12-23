@@ -68,11 +68,9 @@ public abstract class Animation {
         if (maxSteps <= 0) {
             return 0;
         }
-        long actualStep = step / speed;
-        // 适配暂停时间到速度
-        int actualPause = pause <= 0 ? 0 : pause / speed;
-        int currentStep = (int) (actualStep % (maxSteps + actualPause));
-        return Math.min(currentStep, maxSteps);
+        long frameDuration = Math.max(1, speed);
+        long cycle = frameDuration * maxSteps + Math.max(0, pause);
+        return (int) Math.min(Math.floorMod(step, cycle) / frameDuration, maxSteps - 1L);
     }
 
     /**

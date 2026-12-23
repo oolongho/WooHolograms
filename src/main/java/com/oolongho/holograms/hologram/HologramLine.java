@@ -108,18 +108,63 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     // 渲染器
     private NmsHologramRenderer renderer;
     private NmsHologramRenderer previousRenderer;
+    private com.oolongho.holograms.nms.renderer.NmsClickableHologramRenderer interaction;
+    private final Set<UUID> interactionViewers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    void syncInteraction(Player player) {
+        synchronized (renderMutex) {
+            if (type == HologramType.TEXT || !isVisible(player) || !parent.isClickable() || location == null) return;
+            var plugin = WooHolograms.getInstance();
+            if (!plugin.getConfigManager().isInteractionEnabled() || !parent.getParent().interaction().flag("non-text", plugin.getConfig().getBoolean("interaction.non-text", true))) return;
+            if (interaction == null) {
+                interaction = plugin.getRendererFactory().createClickableRenderer();
+                plugin.getHologramManager().registerEntityId(interaction.getEntityId(), parent, this);
+            }
+            var config = plugin.getConfig();
+            var hologram = getHologram();
+            double positionX = location.getX() + (config.getDouble("interaction.offset-x") + hologram.interaction().dimension("x", 0)) + (translationX == null ? hologram.getTranslationX() : translationX);
+            double positionY = location.getY() + (config.getDouble("interaction.offset-y") + hologram.interaction().dimension("y", 0)) + (translationY == null ? hologram.getTranslationY() : translationY);
+            double positionZ = location.getZ() + (config.getDouble("interaction.offset-z") + hologram.interaction().dimension("z", 0)) + (translationZ == null ? hologram.getTranslationZ() : translationZ);
+            var position = new com.oolongho.holograms.nms.util.HologramPosition(positionX, positionY, positionZ);
+            if (interactionViewers.add(player.getUniqueId())) {
+                float width = (float) config.getDouble("interaction.width", 1) * (scaleX == null ? hologram.getScaleX() : scaleX);
+                interaction.display(player, position, hologram.interaction().dimension("width", Math.max(0.01f, width)), hologram.interaction().dimension("height", Math.max(0.01f, (float) getHeight())));
+            } else interaction.move(player, position);
+        }
+    }
+
+    void hideInteraction(Player player) {
+        synchronized (renderMutex) {
+            if (interaction != null && interactionViewers.remove(player.getUniqueId())) interaction.hide(player);
+        }
+    }
+
+    void clearInteraction() {
+        synchronized (renderMutex) {
+            if (interaction == null) return;
+            var manager = WooHolograms.getInstance().getHologramManager();
+            manager.unregisterEntityId(interaction.getEntityId());
+            for (UUID viewer : interactionViewers) {
+                Player player = Bukkit.getPlayer(viewer);
+                if (player != null) interaction.hide(player);
+            }
+            interactionViewers.clear();
+            interaction = null;
+        }
+    }
 
     // 观看者
     private final Set<UUID> viewers;
 
     // 玩家文本缓存（用于占位符）
-    private final Map<UUID, String> playerTextCache;
+
     private final Map<UUID, String> lastTextCache;
 
     // 状态
     private boolean enabled;
     private boolean containsAnimations;
     private boolean containsPlaceholders;
+    private volatile PlaceholderUtil.Template template;
 
     // 渲染锁
     private final Object renderMutex = new Object();
@@ -146,9 +191,9 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         this.facing = 0.0f;
         this.permission = null;
         this.flags = ConcurrentHashMap.newKeySet();
-        this.actions = new EnumMap<>(ClickType.class);
+        this.actions = new java.util.concurrent.ConcurrentHashMap<>();
         this.viewers = ConcurrentHashMap.newKeySet();
-        this.playerTextCache = new ConcurrentHashMap<>();
+
         this.lastTextCache = new ConcurrentHashMap<>();
         this.enabled = true;
 
@@ -165,6 +210,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public final void parseContent() {
         synchronized (renderMutex) {
+            containsPlaceholders = checkContainsPlaceholders(content);
+            template = containsPlaceholders ? PlaceholderUtil.compile(content) : null;
             HologramType prevType = this.type;
             String upperContent = content.toUpperCase(Locale.ROOT);
 
@@ -218,7 +265,6 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
             // 检查是否包含动画和占位符
             this.containsAnimations = checkContainsAnimations(content);
-            this.containsPlaceholders = checkContainsPlaceholders(content);
         }
     }
 
@@ -228,7 +274,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (hologram == null) return;
         HologramManager manager = WooHolograms.getInstance().getHologramManager();
         for (int id : renderer.getEntityIds()) {
-            manager.registerEntityId(id, hologram);
+            manager.registerEntityId(id, parent, this);
         }
     }
 
@@ -264,7 +310,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (text.contains("%")) {
             return true;
         }
-        return text.contains("{player}") || text.contains("{page}") || text.contains("{pages}");
+        return text.contains("{") || text.contains("%");
     }
     
     /**
@@ -462,8 +508,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                     if (renderer != null) {
                         renderer.destroy(player);
                     }
+                    hideInteraction(player);
                     viewers.remove(player.getUniqueId());
-                    playerTextCache.remove(player.getUniqueId());
                     lastTextCache.remove(player.getUniqueId());
                 }
             } else {
@@ -473,8 +519,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                         renderer.destroy(player);
                     }
                 }
+                clearInteraction();
                 viewers.clear();
-                playerTextCache.clear();
                 lastTextCache.clear();
             }
         }
@@ -547,7 +593,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
             if (players != null && players.length > 0) {
                 for (Player player : players) {
-                    updateTextIfNecessary(player, false);
+                    if (containsPlaceholders) updateTextIfNecessary(player, true);
                 }
             } else {
                 for (UUID uuid : viewers) {
@@ -656,22 +702,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      * @return 未着色的展示文本
      */
     private String buildDisplayText(Player player, boolean update) {
-        UUID uuid = player.getUniqueId();
-        String baseText = playerTextCache.get(uuid);
-
-        // 更新缓存
-        if (update || baseText == null) {
-            baseText = content == null ? "" : content;
-
-            // 解析占位符
-            if (!hasFlag(EnumFlag.DISABLE_PLACEHOLDERS)) {
-                baseText = parsePlaceholders(baseText, player);
-            }
-
-            playerTextCache.put(uuid, baseText);
-        }
-
-        // 动画每次都要重新解析（不使用缓存）
+        String baseText = content;
+        if (containsPlaceholders && !hasFlag(EnumFlag.DISABLE_PLACEHOLDERS)) baseText = parsePlaceholders(baseText, player);
         if (containsAnimations && !hasFlag(EnumFlag.DISABLE_ANIMATIONS)) {
             return parseAnimations(baseText);
         }
@@ -720,6 +752,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         text = text.replace("{page}", String.valueOf(parent != null ? parent.getIndex() + 1 : 1));
         text = text.replace("{pages}", String.valueOf(parent != null && parent.getParent() != null ? parent.getParent().size() : 1));
 
+        if (template != null && text.equals(content)) return template.resolve(player);
         text = PlaceholderUtil.replace(text, player);
 
         return text;
@@ -772,13 +805,13 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public boolean canShow(Player player) {
         // 检查权限
-        if (!hasPermission(player)) {
+        if (!hasPermission(player) || !com.oolongho.holograms.visibility.Conditions.matches(conditions, player)) {
             return false;
         }
 
         // 检查父级权限
         if (parent != null && parent.getParent() != null) {
-            return parent.getParent().canShow(player);
+            return parent.available(player) && parent.getParent().canShow(player);
         }
 
         return true;
@@ -817,10 +850,11 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void updateVisibility(Player player) {
         synchronized (renderMutex) {
-            if (isVisible(player) && !(hasPermission(player) && isInDisplayRange(player))) {
+            if (isVisible(player) && !(enabled && canShow(player) && isInDisplayRange(player))) {
                 hide(player);
-            } else if (!isVisible(player) && hasPermission(player) && isInDisplayRange(player)) {
+            } else if (!isVisible(player) && enabled && canShow(player) && isInDisplayRange(player)) {
                 show(player);
+                syncInteraction(player);
             }
         }
     }
@@ -866,6 +900,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                 }
             }
         }
+        changed();
     }
 
     /**
@@ -875,6 +910,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void removeFlag(EnumFlag flag) {
         this.flags.remove(flag);
+        changed();
     }
 
     /**
@@ -882,6 +918,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void clearFlags() {
         this.flags.clear();
+        changed();
     }
 
     /*
@@ -1179,6 +1216,9 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public HologramLine clone(HologramPage parent, Location location) {
         HologramLine line = new HologramLine(parent, location, this.content);
+        line.conditions(conditions);
+        line.moveDuration = moveDuration;
+        line.enabled = enabled;
         line.setHeight(this.height);
         line.setOffsetX(this.offsetX);
         line.setOffsetY(this.offsetY);
@@ -1199,7 +1239,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         line.addFlags(this.flags.toArray(EnumFlag[]::new));
         for (Map.Entry<ClickType, List<Action>> entry : this.actions.entrySet()) {
             for (Action action : entry.getValue()) {
-                line.addAction(entry.getKey(), action);
+                line.addAction(entry.getKey(), Action.read(action.serialize()));
             }
         }
         return line;
@@ -1213,16 +1253,14 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      * 启用此行
      */
     public void enable() {
-        this.enabled = true;
-        show();
+        setEnabled(true);
     }
 
     /**
      * 禁用此行
      */
     public void disable() {
-        this.enabled = false;
-        hide();
+        setEnabled(false);
     }
 
     /**
@@ -1230,6 +1268,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void destroy() {
         synchronized (renderMutex) {
+            clearInteraction();
             // TEXT 行的渲染器由 PageTextRendererImpl 管理，此处只清理缓存
             if (type == HologramType.TEXT) {
                 // 清理 previousRenderer（从其他类型变为TEXT时遗留的旧渲染器）
@@ -1240,7 +1279,6 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                     previousRenderer = null;
                 }
                 viewers.clear();
-                playerTextCache.clear();
                 lastTextCache.clear();
                 return;
             }
@@ -1276,7 +1314,6 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                 previousRenderer = null;
             }
             viewers.clear();
-            playerTextCache.clear();
             lastTextCache.clear();
         }
     }
@@ -1299,23 +1336,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setLocation(Location location) {
         synchronized (renderMutex) {
-            Location oldLocation = this.location;
-            this.location = location != null ? location.clone() : null;
-
-            // TEXT 行位置由 PageTextRendererImpl 管理
-            if (type == HologramType.TEXT) {
-                return;
-            }
-
-            if (renderer != null && oldLocation != null && !oldLocation.equals(location)) {
-                for (UUID uuid : viewers) {
-                    Player viewer = Bukkit.getPlayer(uuid);
-                    if (viewer != null && viewer.isOnline()) {
-                        renderer.destroy(viewer);
-                        renderer.render(viewer, this.location, this);
-                    }
-                }
-            }
+            this.location = location == null ? null : location.clone();
         }
     }
 
@@ -1328,12 +1349,49 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      * 
      * @param content 新内容
      */
+    private int moveDuration = -1;
+    public int moveDuration() { return moveDuration; }
+    public void moveDuration(int ticks) { moveDuration = Math.clamp(ticks, -1, 59); }
+
+    private java.util.List<java.util.Map<?, ?>> conditions = java.util.List.of();
+
+    public void conditions(java.util.List<java.util.Map<?, ?>> rules) { conditions = rules; }
+    public java.util.List<java.util.Map<?, ?>> conditions() { return conditions; }
+    public boolean conditional() { return !conditions.isEmpty(); }
+
+    public boolean dynamic() {
+        return containsAnimations || containsPlaceholders || isChromaBackground() || isChromaGlow();
+    }
+
+    private void styleChanged() {
+        changed();
+        if (parent == null || parent.getParent() == null) return;
+        if (parent.getParent().batching()) parent.getParent().structureChanged();
+        else if (parent.getLines().contains(this)) parent.onLoadComplete();
+    }
+
+    private void changed() {
+        if (parent != null && parent.getParent() != null) {
+            parent.invalidateDynamic();
+            parent.getParent().save();
+        }
+    }
+
     public void setContent(String content) {
+        HologramType previousType;
         synchronized (renderMutex) {
+            previousType = type;
             this.content = content != null ? content : "";
             parseContent();
-            update(true);
+            if (previousType != type) {
+                hidePreviousIfNecessary();
+                clearInteraction();
+                viewers.clear();
+                lastTextCache.clear();
+            } else if (type != HologramType.TEXT) update(true);
         }
+        changed();
+        if (parent != null && parent.getLines().contains(this)) parent.contentChanged(this, previousType);
     }
 
     public HologramType getType() {
@@ -1379,7 +1437,9 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     }
 
     public void setHeight(double height) {
+        if (!Double.isFinite(height) || height < 0) throw new IllegalArgumentException("height");
         this.height = height;
+        styleChanged();
     }
 
     public double getOffsetX() {
@@ -1388,6 +1448,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setOffsetX(double offsetX) {
         this.offsetX = offsetX;
+        styleChanged();
     }
 
     public double getOffsetY() {
@@ -1396,6 +1457,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setOffsetY(double offsetY) {
         this.offsetY = offsetY;
+        styleChanged();
     }
 
     public double getOffsetZ() {
@@ -1404,6 +1466,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setOffsetZ(double offsetZ) {
         this.offsetZ = offsetZ;
+        styleChanged();
     }
 
     /**
@@ -1424,6 +1487,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (parent != null) {
             parent.onLineOffsetChanged();
         }
+        changed();
     }
 
     public float getFacing() {
@@ -1432,6 +1496,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setFacing(float facing) {
         this.facing = facing;
+        styleChanged();
     }
 
     public Float getCustomYaw() {
@@ -1441,8 +1506,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     public void setCustomYaw(Float customYaw) {
         synchronized (renderMutex) {
             this.customYaw = customYaw;
-            update(true);
         }
+        styleChanged();
     }
 
     public Float getCustomPitch() {
@@ -1452,8 +1517,8 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     public void setCustomPitch(Float customPitch) {
         synchronized (renderMutex) {
             this.customPitch = customPitch;
-            update(true);
         }
+        styleChanged();
     }
 
     public boolean hasCustomFacing() {
@@ -1463,6 +1528,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     public void clearCustomFacing() {
         this.customYaw = null;
         this.customPitch = null;
+        styleChanged();
     }
 
     // ==================== 行级别动作方法 ====================
@@ -1473,10 +1539,11 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void addAction(ClickType clickType, Action action) {
         boolean wasClickable = parent != null && parent.isClickable();
-        actions.computeIfAbsent(clickType, k -> new ArrayList<>()).add(action);
+        actions.computeIfAbsent(clickType, ignored -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(action);
         if (parent != null) {
             parent.onLineActionsChanged(wasClickable);
         }
+        changed();
     }
 
     /**
@@ -1523,6 +1590,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (parent != null) {
             parent.onLineActionsChanged(wasClickable);
         }
+        changed();
     }
 
     public void clearAllActions() {
@@ -1531,6 +1599,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (parent != null) {
             parent.onLineActionsChanged(wasClickable);
         }
+        changed();
     }
 
     public void removeAction(ClickType clickType, int index) {
@@ -1542,6 +1611,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
                 parent.onLineActionsChanged(wasClickable);
             }
         }
+        changed();
     }
 
     public void setAction(ClickType clickType, int index, Action action) {
@@ -1549,6 +1619,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         if (actionList != null && index >= 0 && index < actionList.size()) {
             actionList.set(index, action);
         }
+        changed();
     }
 
     public void executeActions(Player player, ClickType clickType) {
@@ -1599,6 +1670,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setPermission(String permission) {
         this.permission = permission;
+        styleChanged();
     }
 
     public Set<EnumFlag> getFlags() {
@@ -1622,7 +1694,10 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
     }
 
     public void setEnabled(boolean enabled) {
+        if (this.enabled == enabled) return;
         this.enabled = enabled;
+        if (!enabled) hide();
+        styleChanged();
     }
 
     public Brightness getBrightness() {
@@ -1631,6 +1706,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setBrightness(Brightness brightness) {
         this.brightness = brightness;
+        styleChanged();
     }
 
     public Billboard getBillboard() {
@@ -1639,6 +1715,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
 
     public void setBillboard(Billboard billboard) {
         this.billboard = billboard;
+        styleChanged();
     }
 
     // ==================== Display Entity 属性方法 ====================
@@ -1671,6 +1748,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         this.scaleX = x;
         this.scaleY = y;
         this.scaleZ = z;
+        styleChanged();
     }
 
     /**
@@ -1701,6 +1779,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
         this.translationX = x;
         this.translationY = y;
         this.translationZ = z;
+        styleChanged();
     }
 
     /**
@@ -1715,6 +1794,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void setShadowRadius(Float shadowRadius) {
         this.shadowRadius = shadowRadius;
+        styleChanged();
     }
 
     /**
@@ -1729,6 +1809,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void setShadowStrength(Float shadowStrength) {
         this.shadowStrength = shadowStrength;
+        styleChanged();
     }
 
     /**
@@ -1743,6 +1824,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void setGlowColor(Integer glowColor) {
         this.glowColor = glowColor;
+        styleChanged();
     }
 
     /**
@@ -1768,6 +1850,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void setChromaBackground(Boolean chromaBackground) {
         this.chromaBackground = chromaBackground;
+        styleChanged();
     }
 
     /**
@@ -1793,6 +1876,7 @@ public class HologramLine implements com.oolongho.holograms.api.hologram.Hologra
      */
     public void setChromaGlow(Boolean chromaGlow) {
         this.chromaGlow = chromaGlow;
+        styleChanged();
     }
 
     public int[] getEntityIds() {

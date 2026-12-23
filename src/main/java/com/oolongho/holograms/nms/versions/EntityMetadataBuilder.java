@@ -259,6 +259,15 @@ public class EntityMetadataBuilder {
      * @param billboard Billboard 模式
      * @return this
      */
+    private void withDuration(HologramLine line, Hologram hologram) {
+        if (EntityMetadataType.MOVE_DURATION != null) {
+            int duration = com.oolongho.holograms.WooHolograms.getInstance().getConfig().getInt("render.teleport-duration", 0);
+            if (hologram != null && hologram.moveDuration() >= 0) duration = hologram.moveDuration();
+            if (line != null && line.moveDuration() >= 0) duration = line.moveDuration();
+            watchableObjects.add(EntityMetadataType.MOVE_DURATION.construct(Math.clamp(duration, 0, 59)));
+        }
+    }
+
     public EntityMetadataBuilder withBillboard(Billboard billboard) {
         if (billboard == null) {
             billboard = Billboard.CENTER;
@@ -509,6 +518,7 @@ public class EntityMetadataBuilder {
      * @return this
      */
     public EntityMetadataBuilder withDisplayProperties(HologramLine line, Hologram hologram, boolean skipGlowColor) {
+        withDuration(line, hologram);
         // 缩放：行级别优先，否则继承全息图
         float sx = 1.0f, sy = 1.0f, sz = 1.0f;
         if (hologram != null) {
@@ -522,9 +532,7 @@ public class EntityMetadataBuilder {
             if (line.getScaleZ() != null) sz = line.getScaleZ();
         }
         // 仅在非默认值时写入，减少网络包大小
-        if (sx != 1.0f || sy != 1.0f || sz != 1.0f) {
-            withScale(sx, sy, sz);
-        }
+        withScale(sx, sy, sz);
 
         // 平移
         double tx = 0, ty = 0, tz = 0;
@@ -538,25 +546,19 @@ public class EntityMetadataBuilder {
             if (line.getTranslationY() != null) ty = line.getTranslationY();
             if (line.getTranslationZ() != null) tz = line.getTranslationZ();
         }
-        if (tx != 0 || ty != 0 || tz != 0) {
-            withTranslation(tx, ty, tz);
-        }
+        withTranslation(tx, ty, tz);
 
         // 阴影半径
         float sRadius = 0;
         if (hologram != null) sRadius = hologram.getShadowRadius();
         if (line != null && line.getShadowRadius() != null) sRadius = line.getShadowRadius();
-        if (sRadius != 0) {
-            withShadowRadius(sRadius);
-        }
+        withShadowRadius(sRadius);
 
         // 阴影强度
         float sStrength = 1.0f;
         if (hologram != null) sStrength = hologram.getShadowStrength();
         if (line != null && line.getShadowStrength() != null) sStrength = line.getShadowStrength();
-        if (sStrength != 1.0f) {
-            withShadowStrength(sStrength);
-        }
+        withShadowStrength(sStrength);
 
         // 发光颜色
         if (!skipGlowColor) {
@@ -592,6 +594,7 @@ public class EntityMetadataBuilder {
      * @return this
      */
     public EntityMetadataBuilder withDisplayProperties(List<HologramLine> lines, Hologram hologram, boolean skipGlowColor) {
+        withDuration(lines == null || lines.isEmpty() ? null : lines.getFirst(), hologram);
         // 缩放：每个分量使用第一个非 null 行值
         float sx = 1.0f, sy = 1.0f, sz = 1.0f;
         if (hologram != null) {
@@ -611,9 +614,7 @@ public class EntityMetadataBuilder {
             if (ly != null) sy = ly;
             if (lz != null) sz = lz;
         }
-        if (sx != 1.0f || sy != 1.0f || sz != 1.0f) {
-            withScale(sx, sy, sz);
-        }
+        withScale(sx, sy, sz);
 
         // 平移
         double tx = 0, ty = 0, tz = 0;
@@ -634,9 +635,7 @@ public class EntityMetadataBuilder {
             if (dy != null) ty = dy;
             if (dz != null) tz = dz;
         }
-        if (tx != 0 || ty != 0 || tz != 0) {
-            withTranslation(tx, ty, tz);
-        }
+        withTranslation(tx, ty, tz);
 
         // 阴影半径
         float sRadius = 0;
@@ -646,9 +645,7 @@ public class EntityMetadataBuilder {
                 if (line.getShadowRadius() != null) { sRadius = line.getShadowRadius(); break; }
             }
         }
-        if (sRadius != 0) {
-            withShadowRadius(sRadius);
-        }
+        withShadowRadius(sRadius);
 
         // 阴影强度
         float sStrength = 1.0f;
@@ -658,9 +655,7 @@ public class EntityMetadataBuilder {
                 if (line.getShadowStrength() != null) { sStrength = line.getShadowStrength(); break; }
             }
         }
-        if (sStrength != 1.0f) {
-            withShadowStrength(sStrength);
-        }
+        withShadowStrength(sStrength);
 
         // 发光颜色
         if (!skipGlowColor) {

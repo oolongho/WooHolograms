@@ -54,6 +54,7 @@ public final class HologramBuilder {
     private double displayRange = -1;
     private double updateRange = -1;
     private int updateInterval = -1;
+    private int rotationTicks = -1;
     private Billboard billboard;
     private TextAlignment alignment;
     private Boolean doubleSided;
@@ -77,6 +78,16 @@ public final class HologramBuilder {
     private String permission;
     private final List<EnumFlag> flags = new ArrayList<>();
 
+    public HologramBuilder rotateEvery(int ticks) {
+        if (ticks < 0) throw new IllegalArgumentException("ticks");
+        rotationTicks = ticks;
+        return this;
+    }
+
+    private List<LineSpec> activePage() {
+        return pages.isEmpty() ? lines : pages.getLast();
+    }
+
     /**
      * 构造器。调用方应通过 {@link HologramRegistry#builder(String, Location)} 获取构建器
      */
@@ -93,7 +104,7 @@ public final class HologramBuilder {
      * @return this
      */
     public HologramBuilder line(String content) {
-        lines.add(new LineSpec(content, 0, 0, 0));
+        activePage().add(new LineSpec(content, 0, 0, 0));
         return this;
     }
 
@@ -107,7 +118,7 @@ public final class HologramBuilder {
      * @return this
      */
     public HologramBuilder offsetLine(String content, double x, double y, double z) {
-        lines.add(new LineSpec(content, x, y, z));
+        activePage().add(new LineSpec(content, x, y, z));
         return this;
     }
 
@@ -330,6 +341,19 @@ public final class HologramBuilder {
             throw new IllegalStateException("创建全息图失败: " + name + "（名称非法/已存在、位置无效或超出每世界数量限制）");
         }
 
+        hologram.batch(() -> apply(hologram));
+
+        // 创建时页面为空未能立即显示，内容就绪后向范围内玩家显示
+        hologram.showToNearby();
+
+        // 定时销毁
+        if (expireAfterTicks >= 0) {
+            registry.scheduleDeletion(hologram, expireAfterTicks);
+        }
+        return hologram;
+    }
+
+    private void apply(Hologram hologram) {
         // 应用可选属性（-1/null 表示未设置，沿用默认值）
         if (lineHeight > 0) hologram.setLineHeight(lineHeight);
         if (displayRange > 0) hologram.setDisplayRange(displayRange);
@@ -369,15 +393,7 @@ public final class HologramBuilder {
         for (List<LineSpec> pageLines : pages) {
             writePage(hologram.addPage(), pageLines);
         }
-
-        // 创建时页面为空未能立即显示，内容就绪后向范围内玩家显示
-        hologram.showToNearby();
-
-        // 定时销毁
-        if (expireAfterTicks >= 0) {
-            registry.scheduleDeletion(hologram, expireAfterTicks);
-        }
-        return hologram;
+        if (rotationTicks >= 0) hologram.rotateEvery(rotationTicks);
     }
 
     /**

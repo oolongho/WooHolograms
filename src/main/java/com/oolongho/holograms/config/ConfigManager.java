@@ -57,6 +57,9 @@ public class ConfigManager {
     // 交互设置
     private boolean interactionEnabled;
     private int clickCooldownTicks;
+    private volatile com.oolongho.holograms.action.ClickPolicy clickPolicy;
+
+    public com.oolongho.holograms.action.ClickPolicy getClickPolicy() { return clickPolicy; }
 
     // 文本渲染设置
     private boolean textComponentRender;
@@ -119,7 +122,8 @@ public class ConfigManager {
         defaultChromaGlow = config.getBoolean("defaults.default-chroma-glow", false);
 
         // 性能设置
-        renderInterval = config.getLong("performance.render-interval", 2L);
+        renderInterval = Math.clamp(config.getLong("performance.render-interval", 2L), 1L, 1200L);
+        com.oolongho.holograms.util.PlaceholderUtil.configure(config);
 
         // 动画设置
         animationEnabled = config.getBoolean("animation.enabled", true);
@@ -127,6 +131,9 @@ public class ConfigManager {
         // 交互设置
         interactionEnabled = config.getBoolean("interaction.enabled", true);
         // 点击冷却按 tick 配置（20 tick = 1 秒），消费方使用毫秒
+        clickPolicy = new com.oolongho.holograms.action.ClickPolicy(config.getString("interaction.cooldown-scope", "PLAYER"),
+                config.getBoolean("interaction.fallback-to-page", true), config.getBoolean("interaction.execute-both", false),
+                config.getDouble("interaction.max-distance", 6));
         clickCooldownTicks = Math.max(0, config.getInt("interaction.click-cooldown", 10));
 
         // 文本渲染设置

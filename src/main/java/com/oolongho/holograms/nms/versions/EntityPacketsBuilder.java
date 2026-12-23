@@ -33,8 +33,24 @@ public class EntityPacketsBuilder {
 
     private static final Set<net.minecraft.world.entity.Relative> EMPTY_RELATIVES = Set.of();
     private static final EntityPacketHelper PACKET_HELPER = EntityPacketHelperFactory.getInstance();
+    private static final ThreadLocal<Batch> ACTIVE_BATCH = new ThreadLocal<>();
 
     private final List<Packet<?>> packets;
+    private it.unimi.dsi.fastutil.ints.IntArrayList removals;
+    private boolean consumed;
+    private boolean onlyRemovals = true;
+
+    private void flushRemovals() {
+        if (removals == null) return;
+        packets.add(new ClientboundRemoveEntitiesPacket(removals.toIntArray()));
+        removals = null;
+    }
+
+    private void append(Packet<?> packet) {
+        onlyRemovals = false;
+        flushRemovals();
+        packets.add(packet);
+    }
 
     private EntityPacketsBuilder() {
         this.packets = new ArrayList<>();
@@ -46,9 +62,49 @@ public class EntityPacketsBuilder {
      * @param player 目标玩家
      */
     public void sendTo(Player player) {
-        for (Packet<?> packet : packets) {
-            sendPacket(player, packet);
+        Batch activeBatch = ACTIVE_BATCH.get();
+        if (activeBatch != null && activeBatch.accepts(player)) {
+            activeBatch.add(this);
+            return;
         }
+        sendPacketsTo(player, consumePackets());
+    }
+
+    private List<Packet<?>> consumePackets() {
+        if (consumed) return List.of();
+        consumed = true;
+        flushRemovals();
+        if (packets.isEmpty()) return List.of();
+        return List.copyOf(packets);
+    }
+
+    private List<Packet<?>> consumePackets(it.unimi.dsi.fastutil.ints.IntArrayList mergedRemovals) {
+        if (consumed) return List.of();
+        if (onlyRemovals && removals != null) {
+            consumed = true;
+            for (int index = 0; index < removals.size(); index++) {
+                mergedRemovals.add(removals.getInt(index));
+            }
+            removals = null;
+            return List.of();
+        }
+        return consumePackets();
+    }
+
+    private static void sendPacketsTo(Player player, List<Packet<?>> packets) {
+        if (player == null || packets.isEmpty()) return;
+        if (com.oolongho.holograms.util.SchedulerUtil.isFolia() && !org.bukkit.Bukkit.isOwnedByCurrentRegion(player)) {
+            com.oolongho.holograms.util.SchedulerUtil.onPlayer(player, () -> sendNow(player, packets));
+            return;
+        }
+        sendNow(player, packets);
+    }
+
+    private static void sendNow(Player player, List<Packet<?>> packets) {
+        var connection = ((CraftPlayer) player).getHandle().connection;
+        if (connection == null) return;
+        com.oolongho.holograms.util.Profiler.getInstance().count("nms.packets", packets.size());
+        for (Packet<?> packet : packets) connection.send(packet);
     }
 
     /**
@@ -74,7 +130,7 @@ public class EntityPacketsBuilder {
                 position.getYaw()
         );
 
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -103,7 +159,7 @@ public class EntityPacketsBuilder {
                 yaw
         );
 
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -115,13 +171,13 @@ public class EntityPacketsBuilder {
      * @return this
      */
     public EntityPacketsBuilder withEntityMetadata(int entityId, List<SynchedEntityData.DataItem<?>> items) {
-        List<SynchedEntityData.DataValue<?>> cs = new ArrayList<>();
+        List<SynchedEntityData.DataValue<?>> cs = new ArrayList<>(items.size());
         for (SynchedEntityData.DataItem<?> item : items) {
             cs.add(item.value());
         }
 
         ClientboundSetEntityDataPacket packet = new ClientboundSetEntityDataPacket(entityId, cs);
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -141,7 +197,7 @@ public class EntityPacketsBuilder {
                 entityId,
                 Collections.singletonList(equipmentPair)
         );
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -163,7 +219,7 @@ public class EntityPacketsBuilder {
                 EMPTY_RELATIVES,
                 false
         );
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -193,7 +249,7 @@ public class EntityPacketsBuilder {
         buf.writeVarInt(entityId);
         buf.writeIntArray(passengers);
         ClientboundSetPassengersPacket packet = ClientboundSetPassengersPacket.STREAM_CODEC.decode(buf.getSerializer());
-        packets.add(packet);
+        append(packet);
         return this;
     }
 
@@ -204,14 +260,11 @@ public class EntityPacketsBuilder {
      * @return this
      */
     public EntityPacketsBuilder withRemoveEntity(int entityId) {
-        ClientboundRemoveEntitiesPacket packet = new ClientboundRemoveEntitiesPacket(entityId);
-        packets.add(packet);
+        if (removals == null) removals = new it.unimi.dsi.fastutil.ints.IntArrayList();
+        removals.add(entityId);
         return this;
     }
 
-    private void sendPacket(Player player, Packet<?> packet) {
-        ((CraftPlayer) player).getHandle().connection.send(packet);
-    }
 
     private net.minecraft.world.item.ItemStack itemStackToNms(ItemStack itemStack) {
         return CraftItemStack.asNMSCopy(itemStack);
@@ -224,5 +277,78 @@ public class EntityPacketsBuilder {
      */
     public static EntityPacketsBuilder create() {
         return new EntityPacketsBuilder();
+    }
+
+    public static Batch batch(Player player) {
+        return new Batch(player);
+    }
+
+    public static final class Batch {
+        private final Player player;
+        private final List<EntityPacketsBuilder> builders = new ArrayList<>();
+        private final it.unimi.dsi.fastutil.ints.IntArrayList removals = new it.unimi.dsi.fastutil.ints.IntArrayList();
+        private boolean sent;
+
+        private Batch(Player player) {
+            this.player = player;
+        }
+
+        public Batch add(EntityPacketsBuilder builder) {
+            if (!sent && builder != null) builders.add(builder);
+            return this;
+        }
+
+        public Batch withRemoveEntity(int entityId) {
+            if (!sent) removals.add(entityId);
+            return this;
+        }
+
+        public void run(Runnable task) {
+            if (task == null || sent) return;
+            Batch previous = ACTIVE_BATCH.get();
+            ACTIVE_BATCH.set(this);
+            try {
+                task.run();
+            } finally {
+                if (previous == null) ACTIVE_BATCH.remove();
+                else ACTIVE_BATCH.set(previous);
+            }
+        }
+
+        private boolean accepts(Player candidate) {
+            return candidate != null && player != null
+                    && candidate.getUniqueId().equals(player.getUniqueId());
+        }
+
+        private void mergeInto(Batch target) {
+            if (sent || target == this) return;
+            target.builders.addAll(builders);
+            for (int index = 0; index < removals.size(); index++) {
+                target.removals.add(removals.getInt(index));
+            }
+            sent = true;
+        }
+
+        public void send() {
+            if (sent) return;
+            Batch activeBatch = ACTIVE_BATCH.get();
+            if (activeBatch != null && activeBatch != this && activeBatch.accepts(player)) {
+                mergeInto(activeBatch);
+                return;
+            }
+            sent = true;
+            List<Packet<?>> combined = new ArrayList<>();
+            it.unimi.dsi.fastutil.ints.IntArrayList mergedRemovals = new it.unimi.dsi.fastutil.ints.IntArrayList();
+            for (EntityPacketsBuilder builder : builders) {
+                combined.addAll(builder.consumePackets(mergedRemovals));
+            }
+            for (int index = 0; index < removals.size(); index++) {
+                mergedRemovals.add(removals.getInt(index));
+            }
+            if (!mergedRemovals.isEmpty()) {
+                combined.add(new ClientboundRemoveEntitiesPacket(mergedRemovals.toIntArray()));
+            }
+            sendPacketsTo(player, combined.isEmpty() ? List.of() : List.copyOf(combined));
+        }
     }
 }

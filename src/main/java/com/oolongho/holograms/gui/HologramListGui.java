@@ -1,397 +1,135 @@
 package com.oolongho.holograms.gui;
 
-import com.oolongho.holograms.WooHolograms;
 import com.oolongho.holograms.hologram.Hologram;
-import com.oolongho.holograms.hologram.HologramPage;
-import com.oolongho.holograms.util.Profiler;
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.entity.Player;
 
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
-public class HologramListGui extends GuiScreen {
+final class HologramListGui {
+    private static final List<String> SORTS = List.of("name", "distance", "enabled", "pages", "lines");
+    private static final List<String> FILTERS = List.of("all", "world", "conditions", "animation", "pending", "conflict");
+    private final GuiSession ui;
+    private final Map<String, GuiEditService.Target> selected = new LinkedHashMap<>();
+    private String search = "";
+    private int page;
+    private int sort;
+    private int filter;
 
-    private final WooHolograms plugin;
-    private final GuiManager guiManager;
-    private final ChatInputManager chatInputManager;
-    private int currentPage;
-    private SortType sortType;
-    private static final int ITEMS_PER_PAGE = 45;
-    private static final int START_SLOT = 9;
+    HologramListGui(GuiSession ui) { this.ui = ui; }
 
-    private final Player viewer;
-
-    public HologramListGui(WooHolograms plugin, GuiManager guiManager, ChatInputManager chatInputManager, int page) {
-        this(plugin, guiManager, chatInputManager, page, SortType.NAME, null);
-    }
-
-    public HologramListGui(WooHolograms plugin, GuiManager guiManager, ChatInputManager chatInputManager, int page, SortType sortType) {
-        this(plugin, guiManager, chatInputManager, page, sortType, null);
-    }
-
-    public HologramListGui(WooHolograms plugin, GuiManager guiManager, ChatInputManager chatInputManager, int page, SortType sortType, Player viewer) {
-        super("hologram_list", plugin.getMessages().get("gui.title-list"), 54);
-        this.plugin = plugin;
-        this.guiManager = guiManager;
-        this.chatInputManager = chatInputManager;
-        this.currentPage = page;
-        this.sortType = sortType;
-        this.viewer = viewer;
-        
-        render();
-    }
-
-    private void render() {
-        clearButtons();
-        
-        setButton(0, GuiButton.builder(Material.CLOCK)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-reload"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-reload"),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-reload")))
-                .onClick(context -> {
-                    Player player = context.getPlayer();
-                    if (!player.hasPermission("wooholograms.command.reload")) {
-                        plugin.getMessages().send(player, "gui.msg-no-permission");
-                        return;
-                    }
-                    plugin.getConfigManager().reload();
-                    plugin.getMessages().reload();
-                    plugin.getStorage().reload();
-                    plugin.getHologramManager().reload();
-
-                    plugin.getMessages().send(player, "gui.msg-reloaded");
-                    guiManager.openGui(player, new HologramListGui(plugin, guiManager, chatInputManager, currentPage, sortType, viewer));
-                })
-                .build());
-
-        setButton(2, GuiButton.builder(Material.COMPARATOR)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-profiler"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-profiler"),
-                        plugin.getMessages().getString("gui.hologram-list.lore-profiler-state",
-                                "state", plugin.getMessages().getRaw(Profiler.getInstance().isEnabled() ? "state-enabled" : "state-disabled")),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-view")))
-                .onClick(context -> {
-                    guiManager.openGui(context.getPlayer(), new ProfilerGui(plugin, guiManager, chatInputManager));
-                })
-                .build());
-
-        // slot 3 由 fillFirstRow 填充为背景
-
-        setButton(4, GuiButton.builder(Material.EMERALD)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-create"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-create"),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-add")))
-                .onClick(context -> {
-                    Player player = context.getPlayer();
-                    if (!player.hasPermission("wooholograms.command.create")) {
-                        plugin.getMessages().send(player, "gui.msg-no-permission");
-                        return;
-                    }
-                    player.closeInventory();
-
-                    chatInputManager.requestInput(player, plugin.getMessages().get("gui.prompt.hologram-name"),
-                            ChatInputManager.InputType.HOLOGRAM_NAME, input -> {
-                        if (plugin.getHologramManager().containsHologram(input)) {
-                            plugin.getMessages().send(player, "gui.msg-hologram-exists", "name", input);
-                            guiManager.openGui(player, new HologramListGui(plugin, guiManager, chatInputManager, currentPage, sortType, viewer));
-                            return;
-                        }
-
-                        Location loc = player.getLocation();
-                        Hologram newHologram = plugin.getHologramManager().createHologram(input, loc);
-
-                        if (newHologram != null) {
-                            HologramPage page = newHologram.getPage(0);
-                            if (page != null) {
-                                page.addLine(plugin.getMessages().getRaw("gui.default-line-text"));
-                            }
-                            newHologram.save();
-                            newHologram.showToNearby();
-
-                            plugin.getMessages().send(player, "gui.msg-create-success", "name", input);
-                            guiManager.openGui(player, new HologramDetailGui(plugin, guiManager, chatInputManager, input, 0));
-                        } else {
-                            plugin.getMessages().send(player, "gui.msg-create-failed");
-                            guiManager.openGui(player, new HologramListGui(plugin, guiManager, chatInputManager, currentPage, sortType, viewer));
-                        }
-                    });
-                })
-                .build());
-        
-        setButton(6, GuiButton.builder(Material.KNOWLEDGE_BOOK)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-help"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-help"),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-view")))
-                .onClick(context -> {
-                    guiManager.openGui(context.getPlayer(), new HelpGui(plugin, guiManager, chatInputManager));
-                })
-                .build());
-        
-        setButton(8, GuiButton.builder(Material.OAK_SIGN)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-nearby"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-nearby"),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-view")))
-                .onClick(context -> {
-                    Player player = context.getPlayer();
-                    showNearbyHolograms(player);
-                })
-                .build());
-        
-        fillFirstRow();
-        
-        List<Hologram> holograms = new ArrayList<>(plugin.getHologramManager().getHolograms());
-        sortHolograms(holograms, viewer);
-        
-        int totalPages = (int) Math.ceil((double) holograms.size() / ITEMS_PER_PAGE);
-        if (totalPages == 0) totalPages = 1;
-        
-        if (currentPage >= totalPages) {
-            currentPage = totalPages - 1;
-        }
-        
-        int startIndex = currentPage * ITEMS_PER_PAGE;
-        int endIndex = Math.min(startIndex + ITEMS_PER_PAGE, holograms.size());
-        
-        for (int i = startIndex; i < endIndex; i++) {
-            Hologram hologram = holograms.get(i);
-            int slot = START_SLOT + (i - startIndex);
-            
-            setButton(slot, createHologramButton(hologram));
-        }
-        
-        if (currentPage > 0) {
-            setButton(45, GuiButton.builder(Material.ARROW)
-                    .name(plugin.getMessages().getString("gui.hologram-list.btn-prev-page"))
-                    .lore(Arrays.asList(
-                            plugin.getMessages().getString("gui.hologram-list.lore-page-current",
-                                    "page", String.valueOf(currentPage + 1)),
-                            plugin.getMessages().getString("gui.hologram-list.lore-prev-page")))
-                    .onClick(context -> {
-                        Player player = context.getPlayer();
-                        guiManager.openGui(player, new HologramListGui(plugin, guiManager, chatInputManager, currentPage - 1, sortType, viewer));
-                    })
-                    .build());
-        }
-
-        setButton(47, GuiButton.builder(Material.HOPPER)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-sort"))
-                .lore(Arrays.asList(
-                        "",
-                        plugin.getMessages().getString("gui.hologram-list.lore-sort-current",
-                                "type", getSortTypeDisplayName()),
-                        "",
-                        plugin.getMessages().getString("gui.hologram-list.lore-sort-switch")))
-                .onClick(context -> {
-                    SortType nextSortType = sortType.next();
-                    guiManager.openGui(context.getPlayer(), new HologramListGui(plugin, guiManager, chatInputManager, 0, nextSortType, viewer));
-                })
-                .build());
-
-        setButton(49, GuiButton.builder(Material.PAPER)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-page-info",
-                        "page", String.valueOf(currentPage + 1), "total", String.valueOf(totalPages)))
-                .lore(Arrays.asList(
-                        "",
-                        plugin.getMessages().getString("gui.hologram-list.lore-total-count",
-                                "count", String.valueOf(holograms.size()))))
-                .build());
-
-        setButton(51, GuiButton.builder(Material.ENDER_CHEST)
-                .name(plugin.getMessages().getString("gui.hologram-list.btn-import"))
-                .lore(Arrays.asList(
-                        plugin.getMessages().getString("gui.hologram-list.lore-import"),
-                        plugin.getMessages().getString("gui.hologram-list.lore-import-support"),
-                        "",
-                        plugin.getMessages().getString("gui.lore-click-import")))
-                .onClick(context -> {
-                    guiManager.openGui(context.getPlayer(), new ConvertGui(plugin, guiManager, chatInputManager));
-                })
-                .build());
-        
-        if (currentPage < totalPages - 1) {
-            setButton(53, GuiButton.builder(Material.ARROW)
-                    .name(plugin.getMessages().getString("gui.hologram-list.btn-next-page"))
-                    .lore(Arrays.asList(
-                            plugin.getMessages().getString("gui.hologram-list.lore-page-current",
-                                    "page", String.valueOf(currentPage + 1)),
-                            plugin.getMessages().getString("gui.hologram-list.lore-next-page")))
-                    .onClick(context -> {
-                        Player player = context.getPlayer();
-                        guiManager.openGui(player, new HologramListGui(plugin, guiManager, chatInputManager, currentPage + 1, sortType, viewer));
-                    })
-                    .build());
-        }
-        
-        fillLastRow();
-    }
-    
-    private void sortHolograms(List<Hologram> holograms, Player viewer) {
-        switch (sortType) {
-            case NAME -> holograms.sort(Comparator.comparing(Hologram::getName, String.CASE_INSENSITIVE_ORDER));
-            case DISTANCE -> {
-                if (viewer != null) {
-                    Location playerLoc = viewer.getLocation();
-                    holograms.sort((h1, h2) -> {
-                        Location loc1 = h1.getLocation();
-                        Location loc2 = h2.getLocation();
-                        if (loc1 == null && loc2 == null) return 0;
-                        if (loc1 == null) return 1;
-                        if (loc2 == null) return -1;
-                        if (loc1.getWorld() != playerLoc.getWorld()) return 1;
-                        if (loc2.getWorld() != playerLoc.getWorld()) return -1;
-                        return Double.compare(playerLoc.distanceSquared(loc1), playerLoc.distanceSquared(loc2));
-                    });
-                }
-            }
-            case ENABLED -> holograms.sort((h1, h2) -> {
-                int cmp = Boolean.compare(h2.isEnabled(), h1.isEnabled());
-                if (cmp != 0) return cmp;
-                return h1.getName().compareToIgnoreCase(h2.getName());
-            });
-            case LINES -> holograms.sort((h1, h2) -> {
-                int lines1 = getTotalLines(h1);
-                int lines2 = getTotalLines(h2);
-                int cmp = Integer.compare(lines2, lines1);
-                if (cmp != 0) return cmp;
-                return h1.getName().compareToIgnoreCase(h2.getName());
-            });
-        }
-    }
-    
-    private int getTotalLines(Hologram hologram) {
-        int total = 0;
-        for (int i = 0; i < hologram.getPageCount(); i++) {
-            HologramPage page = hologram.getPage(i);
-            if (page != null) {
-                total += page.size();
-            }
-        }
-        return total;
-    }
-
-    private GuiButton createHologramButton(Hologram hologram) {
-        Location loc = hologram.getLocation();
-        String worldName = loc != null && loc.getWorld() != null ? loc.getWorld().getName() : "null";
-        String locationStr = loc != null ? String.format("%.1f, %.1f, %.1f", loc.getX(), loc.getY(), loc.getZ()) : "null";
-
-        int totalLines = 0;
-        for (int i = 0; i < hologram.getPageCount(); i++) {
-            HologramPage page = hologram.getPage(i);
-            if (page != null) {
-                totalLines += page.size();
-            }
-        }
-
-        List<String> lore = new ArrayList<>();
-        lore.add("");
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-world", "world", worldName));
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-location", "location", locationStr));
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-state",
-                "state", plugin.getMessages().getRaw(hologram.isEnabled() ? "state-enabled" : "state-disabled")));
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-pages", "pages", String.valueOf(hologram.getPageCount())));
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-lines", "lines", String.valueOf(totalLines)));
-        lore.add("");
-        lore.add(plugin.getMessages().getString("gui.hologram-list.lore-click-detail"));
-
-        return GuiButton.builder(Material.NAME_TAG)
-                .name("<white>" + hologram.getName())
-                .lore(lore)
-                .onClick(context -> {
-                    Player player = context.getPlayer();
-                    guiManager.openGui(player, new HologramDetailGui(plugin, guiManager, chatInputManager, hologram.getName(), 0));
-                })
-                .build();
-    }
-
-    private String getSortTypeDisplayName() {
-        return switch (sortType) {
-            case NAME -> plugin.getMessages().getString("gui.sort-type.name");
-            case DISTANCE -> plugin.getMessages().getString("gui.sort-type.distance");
-            case ENABLED -> plugin.getMessages().getString("gui.sort-type.enabled");
-            case LINES -> plugin.getMessages().getString("gui.sort-type.lines");
+    private boolean matches(Hologram hologram, Location eye) {
+        if (!hologram.isPersistent() || hologram.isDestroyed() || !hologram.getName().toLowerCase(Locale.ROOT).contains(search)) return false;
+        var location = hologram.getLocation();
+        if (location == null || !location.isWorldLoaded()) return false;
+        return switch (FILTERS.get(filter)) {
+            case "world" -> location.getWorld() == eye.getWorld();
+            case "pending" -> hologram.isDirty();
+            case "conflict" -> ui.storage.saveFailed(hologram.getName());
+            case "conditions" -> !hologram.conditions().isEmpty() || hologram.getPages().stream().anyMatch(entry ->
+                    !entry.conditions().isEmpty() || entry.getLines().stream().anyMatch(line -> line.conditional()));
+            case "animation" -> hologram.getPages().stream().anyMatch(entry -> entry.getLines().stream()
+                    .anyMatch(line -> ui.plugin.getAnimationManager().containsAnimations(line.getContent())));
+            default -> true;
         };
     }
 
-    private void showNearbyHolograms(Player player) {
-        Location playerLoc = player.getLocation();
-        int range = 50;
-        
-        List<Hologram> nearbyHolograms = new ArrayList<>();
-        for (Hologram hologram : plugin.getHologramManager().getHolograms()) {
-            Location holoLoc = hologram.getLocation();
-            if (holoLoc != null && holoLoc.getWorld() != null && 
-                holoLoc.getWorld().equals(playerLoc.getWorld()) &&
-                playerLoc.distance(holoLoc) <= range) {
-                nearbyHolograms.add(hologram);
-            }
+    private record Row(Hologram hologram, Location location, double distance, int lines) {
+        static Row of(Hologram hologram, Location eye, boolean count) {
+            Location location = hologram.getLocation();
+            return new Row(hologram, location, location.getWorld() == eye.getWorld() ? location.distanceSquared(eye)
+                    : Double.POSITIVE_INFINITY, count ? lineCount(hologram) : -1);
         }
-        
-        if (nearbyHolograms.isEmpty()) {
-            plugin.getMessages().send(player, "cmd.near-empty", "range", String.valueOf(range));
-        } else {
-            plugin.getMessages().send(player, "cmd.near-header", "range", String.valueOf(range));
-            for (Hologram hologram : nearbyHolograms) {
-                Location loc = hologram.getLocation();
-                double distance = playerLoc.distance(loc);
-                plugin.getMessages().send(player, "cmd.near-item",
-                        "name", hologram.getName(),
-                        "distance", String.format("%.1f", distance),
-                        "x", String.format("%.1f", loc.getX()),
-                        "y", String.format("%.1f", loc.getY()),
-                        "z", String.format("%.1f", loc.getZ()));
-            }
-            plugin.getMessages().send(player, "cmd.near-footer", "count", String.valueOf(nearbyHolograms.size()));
+        static int lineCount(Hologram hologram) {
+            return hologram.getPages().stream().mapToInt(entry -> entry.size()).sum();
         }
     }
-    
-    private void fillFirstRow() {
-        GuiButton background = GuiButton.builder(Material.LIME_STAINED_GLASS_PANE)
-                .name(" ")
-                .build();
-        
-        for (int i = 1; i < 9; i++) {
-            if (getButton(i) == null) {
-                setButton(i, background);
-            }
-        }
-    }
-    
-    private void fillLastRow() {
-        GuiButton background = GuiButton.builder(Material.LIME_STAINED_GLASS_PANE)
-                .name(" ")
-                .build();
-        
-        for (int i = 45; i < 54; i++) {
-            if (getButton(i) == null) {
-                setButton(i, background);
-            }
-        }
-    }
-    
-    public enum SortType {
-        NAME,
-        DISTANCE,
-        ENABLED,
-        LINES;
 
-        public SortType next() {
-            SortType[] values = values();
-            int nextIndex = (this.ordinal() + 1) % values.length;
-            return values[nextIndex];
+    void open() {
+        Location eye = ui.player.getLocation();
+        Comparator<Row> order = switch (SORTS.get(sort)) {
+            case "distance" -> Comparator.comparingDouble(Row::distance);
+            case "enabled" -> Comparator.comparing(row -> !row.hologram.isEnabled());
+            case "pages" -> Comparator.comparingInt((Row row) -> row.hologram.getPageCount()).reversed();
+            case "lines" -> Comparator.comparingInt(Row::lines).reversed();
+            default -> (first, second) -> 0;
+        };
+        var rows = ui.manager.getHolograms().stream().filter(entry -> matches(entry, eye))
+                .map(entry -> Row.of(entry, eye, sort == 4)).sorted(order.thenComparing(row -> row.hologram.getName())).toList();
+        selected.values().removeIf(target -> !ui.edits.current(target));
+        var panel = ui.new Panel(ui.text("browser") + " · " + rows.size(), null);
+        panel.item(0, Material.SPYGLASS, ui.text("search"), List.of(search, ui.text("right-clear")), () ->
+                ui.input(ui.text("search"), search, this::open, value -> { search = value.toLowerCase(Locale.ROOT); page = 0; open(); }),
+                () -> { search = ""; page = 0; open(); });
+        panel.button(1, Material.HOPPER, ui.text("filter"), ui.text(filter == 0 ? "show-all" : filter == 1 ? "current-world" : FILTERS.get(filter)), () -> { filter = (filter + 1) % FILTERS.size(); page = 0; open(); });
+        panel.button(2, Material.COMPARATOR, ui.text("sort"), ui.text(SORTS.get(sort)), () -> { sort = (sort + 1) % SORTS.size(); page = 0; open(); });
+        panel.button(4, Material.EMERALD, ui.text("create"), ui.text("here"), () -> {
+            ui.require("create");
+            ui.input(ui.text("name"), "", this::open, name -> {
+                ui.require("create");
+                Hologram created = ui.manager.createHologram(name, ui.player.getLocation());
+                if (created == null) throw new IllegalArgumentException();
+                created.getPage(0).addLine(ui.plugin.getMessages().getRaw("gui.default-line-text"));
+                ui.storage.saveAsync(created);
+                ui.detail(name, 0);
+            });
+        });
+        panel.button(5, Material.CHEST, ui.text("templates"), "", () -> new StyleTemplateGui(ui, this::open).templates(0));
+        panel.button(6, Material.CLOCK, ui.text("animation"), "", () -> new AnimationEditorGui(ui, this::open, null).library(0));
+        panel.button(7, Material.BOOK, ui.text("help"), "", () -> ui.gui.openGui(ui.player, new HelpGui(ui)));
+        panel.button(8, Material.REPEATER, ui.text("reload"), "", this::reload);
+        int start = panel.pages(page, rows.size(), next -> { page = next; open(); });
+        page = start / 36;
+        var visible = rows.subList(start, Math.min(start + 36, rows.size()));
+        int slot = 9;
+        for (Row row : visible) {
+            Hologram hologram = row.hologram;
+            String name = hologram.getName();
+            Location point = row.location;
+            String position = point.getWorld().getName() + " · " + point.getBlockX() + " " + point.getBlockY() + " " + point.getBlockZ();
+            if (Double.isFinite(row.distance)) position += " · " + (int) Math.sqrt(row.distance) + "m";
+            boolean checked = selected.containsKey(name);
+            Material icon = checked ? Material.LIME_DYE : ui.storage.saveFailed(name) ? Material.REDSTONE : hologram.isDirty() ? Material.CLOCK : hologram.isEnabled() ? Material.MAP : Material.GRAY_DYE;
+            panel.item(slot++, icon, (checked ? "✓ " : "") + name, List.of(position, ui.state(hologram.isEnabled()) + " · " + ui.status(hologram),
+                    ui.text("pages") + ": " + hologram.getPageCount() + "  " + ui.text("lines") + ": " + Row.lineCount(hologram), ui.text("open-select")),
+                    () -> ui.detail(name, 0), () -> { if (checked) selected.remove(name); else select(hologram); open(); });
         }
+        if (visible.isEmpty()) panel.info(22, Material.GLASS_BOTTLE, ui.text("empty"), List.of());
+        panel.button(46, Material.WRITABLE_BOOK, ui.text("select-page"), "", () -> { visible.forEach(row -> select(row.hologram)); open(); });
+        panel.button(47, Material.SHEARS, ui.text("clear"), "", () -> { selected.clear(); open(); });
+        panel.button(48, Material.BUNDLE, ui.text("batch") + " · " + selected.size(), "", () -> {
+            if (selected.isEmpty()) throw new IllegalArgumentException();
+            new BatchEditGui(ui, List.copyOf(selected.values()), () -> { selected.clear(); open(); }, this::open).open();
+        });
+        panel.button(50, Material.ENDER_CHEST, ui.text("convert"), "", () -> {
+            ui.require("convert");
+            ui.gui.openGui(ui.player, new ConvertGui(ui));
+        });
+        panel.button(51, Material.RECOVERY_COMPASS, ui.text("stats"), ui.manager.entityCount() + " / " + ui.manager.sessions(), ui::stats);
+        panel.button(52, Material.SLIME_BALL, ui.text("refresh"), "", this::open);
+        panel.open();
+    }
+
+    private void reload() {
+        ui.require("reload");
+        var panel = ui.new Panel(ui.text("reload"), this::open);
+        var scopes = List.of("config", "lang", "animations", "holograms", "all");
+        var icons = List.of(Material.COMPARATOR, Material.WRITABLE_BOOK, Material.CLOCK, Material.MAP, Material.REPEATER);
+        for (int index = 0; index < scopes.size(); index++) {
+            String scope = scopes.get(index);
+            String title = ui.text("reload-" + scope);
+            panel.button(20 + index, icons.get(index), title, "/wh reload " + scope, () ->
+                    ui.confirm(title, this::reload, () -> { ui.command("reload " + scope); open(); }));
+        }
+        panel.open();
+    }
+
+    private void select(Hologram hologram) {
+        if (selected.size() >= 108 && !selected.containsKey(hologram.getName())) throw new IllegalArgumentException();
+        selected.put(hologram.getName(), new GuiEditService.Target(hologram));
     }
 }

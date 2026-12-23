@@ -18,6 +18,11 @@ import java.util.regex.Pattern;
  */
 public class PlaceholderUtil {
 
+    private static final com.oolongho.holograms.api.registry.DisplayData DATA = new com.oolongho.holograms.api.registry.DisplayData();
+
+    public static com.oolongho.holograms.api.registry.DisplayData displayData() { return DATA; }
+    public static void shutdown() { DATA.clear(); CACHE.clear(); }
+
     private static final Pattern PLACEHOLDER_PATTERN = Pattern.compile("\\{([^}]+)}|%([^%]+)%");
     
     private static final Map<String, Function<Player, String>> BUILTIN_PLACEHOLDERS = new HashMap<>();
@@ -55,43 +60,98 @@ public class PlaceholderUtil {
         if (profiler.isEnabled()) profiler.start("placeholder");
         try {
 
-        Matcher matcher = PLACEHOLDER_PATTERN.matcher(text);
-        StringBuilder result = new StringBuilder();
-
-        while (matcher.find()) {
-            String placeholder = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
-            String replacement = resolvePlaceholder(placeholder.toLowerCase(), player);
-            matcher.appendReplacement(result, replacement != null ? Matcher.quoteReplacement(replacement) : Matcher.quoteReplacement(matcher.group()));
-        }
-
-        matcher.appendTail(result);
-
-        if (Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI") && player != null) {
-            return me.clip.placeholderapi.PlaceholderAPI.setPlaceholders(player, result.toString());
-        }
-
-        return result.toString();
-
+            if (player == null || text.indexOf('%') < 0 && text.indexOf('{') < 0) return text;
+            return compile(text).resolve(player);
         } finally {
             if (profiler.isEnabled()) profiler.stop("placeholder");
         }
     }
-    
-    /**
-     * 解析单个变量
-     *
-     * @param placeholder 变量名（不含括号）
-     * @param player      玩家
-     * @return 替换值，如果无法解析则返回 null
-     */
-    private static String resolvePlaceholder(String placeholder, Player player) {
-        Function<Player, String> resolver = BUILTIN_PLACEHOLDERS.get(placeholder);
-        if (resolver != null && player != null) {
-            return resolver.apply(player);
+
+    private record Entry(String value, long until) {}
+    private record Rule(int interval, boolean shared) {}
+    private record Segment(String value, String key) {}
+    private static final java.util.UUID GLOBAL = new java.util.UUID(0, 0);
+    private static final Map<java.util.UUID, Map<String, Entry>> CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile Map<String, Rule> rules = Map.of();
+    private static volatile Rule defaultRule = new Rule(1, false);
+    private static volatile int limit = 256;
+    private static volatile long tick;
+
+    public static void configure(org.bukkit.configuration.Configuration config) {
+        CACHE.clear();
+        Map<String, Rule> next = new HashMap<>();
+        var section = config.getConfigurationSection("placeholders.rules");
+        if (section != null) for (String key : section.getKeys(false)) {
+            next.put(key, new Rule(Math.max(0, section.getInt(key + ".interval", 1)),
+                    "global".equalsIgnoreCase(section.getString(key + ".scope"))));
         }
-        return null;
+        rules = Map.copyOf(next);
+        limit = Math.max(1, config.getInt("placeholders.cache.max-entries", 256));
+        defaultRule = new Rule(Math.max(0, config.getInt("placeholders.default-interval", 1)), false);
     }
-    
+
+    public static void tick(long now) { tick = now; }
+    public static void clear(java.util.UUID player) { CACHE.remove(player); }
+    public static int entries() { return CACHE.values().stream().mapToInt(Map::size).sum(); }
+
+    public static final class Template {
+        private final java.util.List<Segment> parts;
+        private Template(java.util.List<Segment> parts) { this.parts = parts; }
+        public String resolve(Player player) {
+            StringBuilder output = new StringBuilder();
+            for (Segment part : parts) output.append(part.key == null ? part.value : resolveToken(part, player));
+            return output.toString();
+        }
+    }
+
+    public static Template compile(String input) {
+        Matcher matcher = PLACEHOLDER_PATTERN.matcher(input);
+        java.util.List<Segment> parts = new java.util.ArrayList<>();
+        int cursor = 0;
+        while (matcher.find()) {
+            if (cursor < matcher.start()) parts.add(new Segment(input.substring(cursor, matcher.start()), null));
+            String key = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
+            parts.add(new Segment(matcher.group(), key.toLowerCase(java.util.Locale.ROOT)));
+            cursor = matcher.end();
+        }
+        if (cursor < input.length()) parts.add(new Segment(input.substring(cursor), null));
+        return new Template(java.util.List.copyOf(parts));
+    }
+
+    private static String resolveToken(Segment token, Player player) {
+        if (token.key.startsWith("board:")) {
+            int separator = token.key.lastIndexOf(':');
+            if (separator <= 6) return token.value;
+            try {
+                return DATA.row(token.key.substring(6, separator), Integer.parseInt(token.key.substring(separator + 1)));
+            } catch (NumberFormatException invalid) {
+                return token.value;
+            }
+        }
+        var builtin = BUILTIN_PLACEHOLDERS.get(token.key);
+        if (builtin == null && !token.value.startsWith("%")) return token.value;
+        Rule rule = rules.getOrDefault(token.key, defaultRule);
+        var owner = rule.shared && builtin == null ? GLOBAL : player.getUniqueId();
+        var values = CACHE.computeIfAbsent(owner, ignored -> new java.util.concurrent.ConcurrentHashMap<>());
+        long now = tick;
+        Entry previous = values.get(token.value);
+        if (previous != null && previous.until > now) {
+            Profiler.getInstance().count("placeholder.hit", 1);
+            return previous.value;
+        }
+        Profiler.getInstance().count("placeholder.resolve", 1);
+        String resolved = token.value;
+        if (builtin != null) resolved = builtin.apply(player);
+        else if (Bukkit.getPluginManager().isPluginEnabled("PlaceholderAPI")) {
+            resolved = me.clip.placeholderapi.PlaceholderAPI.setPlaceholders(player, token.value);
+        }
+        if (rule.interval > 0) {
+            if (values.size() >= limit) values.clear();
+            values.put(token.value, new Entry(resolved, now + rule.interval));
+        }
+        return resolved;
+    }
+
     /**
      * 检查文本是否包含变量
      *

@@ -19,7 +19,6 @@ commands:
   wooholograms:
     description: 全息图管理命令
     usage: /wooholograms <create|delete|edit|list|move|line|reload|help>
-    permission: wooholograms.admin
     aliases: [holo, wh, hologram]
 
 permissions:
@@ -28,6 +27,12 @@ permissions:
     default: op
     children:
       wooholograms.command.*: true
+  wooholograms.edit:
+    description: 工作台高级编辑（显示属性、条件、交互与页面设置）
+    default: op
+  wooholograms.command.animation:
+    description: 在工作台新增、编辑、重命名与删除全服动画
+    default: op
   wooholograms.use:
     description: 基本使用权限
     default: true
@@ -35,6 +40,8 @@ permissions:
     description: 所有命令权限
     default: op
     children:
+      wooholograms.edit: true
+      wooholograms.command.animation: true
       wooholograms.command.create: true
       wooholograms.command.delete: true
       wooholograms.command.copy: true
@@ -64,6 +71,20 @@ permissions:
       wooholograms.command.offset: true
       wooholograms.command.height: true
       wooholograms.command.reload: true
+      wooholograms.command.save: true
+      wooholograms.command.validate: true
+      wooholograms.command.stats: true
+      wooholograms.command.restore: true
+      wooholograms.command.undo: true
+      wooholograms.command.redo: true
+      wooholograms.command.preview: true
+      wooholograms.command.nudge: true
+      wooholograms.command.style: true
+      wooholograms.command.template: true
+      wooholograms.command.hand: true
+      wooholograms.command.ce: true
+      wooholograms.command.bind: true
+      wooholograms.command.rotate: true
       wooholograms.command.setpage: true
       wooholograms.command.gui: true
       wooholograms.command.convert: true

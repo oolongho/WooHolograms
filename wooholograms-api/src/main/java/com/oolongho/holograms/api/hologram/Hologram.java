@@ -23,6 +23,14 @@ import java.util.UUID;
  */
 public interface Hologram {
 
+    default void batch(Runnable changes) { changes.run(); }
+
+    default int rotationTicks() { return 0; }
+
+    default void rotateEvery(int ticks) {
+        throw new UnsupportedOperationException("Automatic page rotation is unavailable");
+    }
+
     /*
      * 基本信息
      */

@@ -90,12 +90,14 @@ public class Messages {
         langConfig = YamlConfiguration.loadConfiguration(langFile);
 
         // try-with-resources 确保 InputStream/Reader 关闭（loadConfiguration 不负责关闭）
-        try (InputStream defaultStream = plugin.getResource("lang/zh-CN.yml");
+        String bundled = "lang/" + language + ".yml";
+        try (InputStream defaultStream = plugin.getResource(resourceExists(bundled) ? bundled : defaultFile);
              InputStreamReader reader = defaultStream == null ? null
                      : new InputStreamReader(defaultStream, StandardCharsets.UTF_8)) {
             if (reader != null) {
                 YamlConfiguration defaultConfig = YamlConfiguration.loadConfiguration(reader);
                 langConfig.setDefaults(defaultConfig);
+                langConfig.options().copyDefaults(true);
             }
         } catch (IOException e) {
             plugin.getLogger().warning(() -> "无法加载内置默认语言文件: " + e.getMessage());

@@ -10,7 +10,7 @@ import org.bukkit.Sound;
 import org.bukkit.entity.Player;
 
 import java.util.Collection;
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 
 /**
@@ -24,7 +24,7 @@ public abstract class ActionType {
     /**
      * 动作类型缓存
      */
-    private static final Map<String, ActionType> VALUES = new HashMap<>();
+    private static final Map<String, ActionType> VALUES = new ConcurrentHashMap<>();
 
     /**
      * 根据名称获取动作类型
@@ -36,7 +36,7 @@ public abstract class ActionType {
         if (name == null) {
             return null;
         }
-        return VALUES.get(name.toUpperCase());
+        return VALUES.get(name.toUpperCase(java.util.Locale.ROOT));
     }
 
     /**
@@ -58,7 +58,7 @@ public abstract class ActionType {
         if (name == null) {
             return null;
         }
-        return VALUES.remove(name.toUpperCase());
+        return VALUES.remove(name.toUpperCase(java.util.Locale.ROOT));
     }
 
     /*
@@ -186,7 +186,7 @@ public abstract class ActionType {
             Sound sound;
             try {
                 @SuppressWarnings("removal")
-                Sound s = Sound.valueOf(spl[0].toUpperCase());
+                Sound s = Sound.valueOf(spl[0].toUpperCase(java.util.Locale.ROOT));
                 sound = s;
             } catch (IllegalArgumentException e) {
                 // 尝试使用自定义音效名称
@@ -401,7 +401,7 @@ public abstract class ActionType {
      * @param name 动作类型名称
      */
     protected ActionType(String name) {
-        this.name = name.toUpperCase();
+        this.name = name.toUpperCase(java.util.Locale.ROOT);
         // 注册操作延迟到构造完成后执行，避免在构造函数中泄漏 this
     }
 
@@ -410,10 +410,9 @@ public abstract class ActionType {
      * 在子类构造完成后调用
      */
     protected void register() {
-        if (VALUES.containsKey(this.name)) {
+        if (VALUES.putIfAbsent(this.name, this) != null) {
             throw new IllegalArgumentException("ActionType " + this.name + " 已存在！");
         }
-        VALUES.put(this.name, this);
     }
 
     /**

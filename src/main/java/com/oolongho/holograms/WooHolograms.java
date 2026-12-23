@@ -97,7 +97,7 @@ public class WooHolograms extends JavaPlugin {
         
         // 初始化存储器
         storage = new YamlHologramStorage(this);
-        ((YamlHologramStorage) storage).migrateFromOldFormat();
+
         
         // 初始化 CraftEngine 钩子（软依赖，渲染器通过它解析 CE 自定义物品/方块）
         craftEngineHook = new CraftEngineHook();
@@ -148,6 +148,8 @@ public class WooHolograms extends JavaPlugin {
         com.oolongho.holograms.api.WooHologramsApiProvider.register(new WooHologramsApiImpl(this));
         
         // 加载全息图
+        getServer().getMessenger().registerOutgoingPluginChannel(this, "BungeeCord");
+        ((YamlHologramStorage) storage).migrateFromOldFormat();
         hologramManager.loadAll();
         int hologramCount = hologramManager.getHologramCount();
         getLogger().info(() -> "已加载 " + hologramCount + " 个全息图");
@@ -239,6 +241,7 @@ public class WooHolograms extends JavaPlugin {
         // 清理 GUI
         try {
             guiManager.clear();
+            chatInputManager.clear();
         } catch (Exception e) {
             getLogger().severe("清理 GUI 时出错: " + e.getMessage());
         }
@@ -269,6 +272,8 @@ public class WooHolograms extends JavaPlugin {
         // 注销 API 实例
         com.oolongho.holograms.api.WooHologramsApiProvider.register(null);
 
+        com.oolongho.holograms.util.PlaceholderUtil.shutdown();
+        getServer().getMessenger().unregisterOutgoingPluginChannel(this, "BungeeCord");
         pluginEnabled = false;
         getLogger().info("WooHolograms 已禁用");
     }

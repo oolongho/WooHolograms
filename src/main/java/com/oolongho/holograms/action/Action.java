@@ -1,7 +1,9 @@
 package com.oolongho.holograms.action;
 import com.oolongho.holograms.api.action.ClickType;
 
-import com.oolongho.holograms.WooHolograms;
+import com.oolongho.holograms.visibility.Conditions;
+import java.util.List;
+import java.util.Map;
 import org.bukkit.entity.Player;
 
 /**
@@ -16,6 +18,46 @@ public class Action {
      * 动作类型
      */
     private final ActionType type;
+    private List<Map<?, ?>> conditions = List.of();
+
+    public static Action read(Object raw) {
+        if (raw instanceof String text) return new Action(text);
+        if (raw instanceof Map<?, ?> map && map.get("action") instanceof String text) {
+            Action result = new Action(text);
+            result.conditions = Conditions.read(map.get("conditions"));
+            return result;
+        }
+        throw new IllegalArgumentException("Expected action string or action map");
+    }
+
+    public Object serialize() {
+        return conditions.isEmpty() ? toString() : Map.of("action", toString(), "conditions", conditions);
+    }
+
+    public Action edited(ActionType nextType, String nextData) {
+        Action result = new Action(nextType, nextData, clickType);
+        result.conditions = conditions;
+        return result;
+    }
+
+    public List<Map<?, ?>> conditions() { return conditions; }
+
+    public Action withConditions(List<Map<?, ?>> rules) {
+        Action copy = edited(type, data);
+        copy.conditions = Conditions.read(rules);
+        return copy;
+    }
+
+    public boolean resolved() { return ActionType.getByName(type.getName()) != null; }
+
+    private static ActionType resolve(String name) {
+        ActionType known = ActionType.getByName(name);
+        if (known != null) return known;
+        if (!name.matches("[a-zA-Z0-9_.-]+")) throw new IllegalArgumentException("Invalid action name: " + name);
+        return new ActionType(name) {
+            @Override public boolean execute(Player player, String... args) { return false; }
+        };
+    }
 
     /**
      * 动作数据
@@ -43,15 +85,11 @@ public class Action {
 
         if (normalized.contains(":")) {
             String[] spl = normalized.split(":", 2);
-            this.type = ActionType.getByName(spl[0]);
+            this.type = resolve(spl[0]);
             this.data = spl.length > 1 ? spl[1] : "";
         } else {
-            this.type = ActionType.getByName(normalized);
+            this.type = resolve(normalized);
             this.data = null;
-        }
-
-        if (this.type == null) {
-            throw new IllegalArgumentException("无效的动作类型: " + string);
         }
 
         this.clickType = ClickType.ANY;
@@ -110,13 +148,11 @@ public class Action {
      * @return 是否成功
      */
     public boolean execute(Player player) {
-        if (type == null || player == null) {
-            return false;
-        }
-        if (data != null) {
-            return type.executeWithDebug(player, data);
-        }
-        return type.executeWithDebug(player);
+        if (player == null) return false;
+        if (!Conditions.matches(conditions, player)) return true;
+        ActionType current = ActionType.getByName(type.getName());
+        if (current == null) return false;
+        return data == null ? current.executeWithDebug(player) : current.executeWithDebug(player, data);
     }
 
     /**
@@ -125,7 +161,8 @@ public class Action {
      * @return 动作类型
      */
     public ActionType getType() {
-        return type;
+        ActionType current = ActionType.getByName(type.getName());
+        return current == null ? type : current;
     }
 
     /**
@@ -182,7 +219,6 @@ public class Action {
         try {
             return new Action(string);
         } catch (IllegalArgumentException e) {
-            WooHolograms.getInstance().getLogger().warning("Invalid action format: " + string);
             return null;
         }
     }

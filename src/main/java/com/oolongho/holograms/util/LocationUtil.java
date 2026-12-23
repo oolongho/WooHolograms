@@ -23,7 +23,7 @@ public class LocationUtil {
             return "";
         }
         
-        return String.format("%s,%.2f,%.2f,%.2f,%.2f,%.2f",
+        return String.format(java.util.Locale.ROOT, "%s,%.2f,%.2f,%.2f,%.2f,%.2f",
                 location.getWorld().getName(),
                 location.getX(),
                 location.getY(),
@@ -78,7 +78,7 @@ public class LocationUtil {
             return "";
         }
         
-        return String.format("%s,%.2f,%.2f,%.2f",
+        return String.format(java.util.Locale.ROOT, "%s,%.2f,%.2f,%.2f",
                 location.getWorld().getName(),
                 location.getX(),
                 location.getY(),
@@ -216,7 +216,7 @@ public class LocationUtil {
 
         // 尝试使用冒号分隔
         String[] parts;
-        if (string.contains(":")) {
+        if (!string.contains(",") && string.contains(":")) {
             parts = string.split(":");
         } else if (string.contains(",")) {
             parts = string.split(",");

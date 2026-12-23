@@ -1,6 +1,6 @@
 # WooHolograms API 文档（v2）
 
-适用于 WooHolograms **1.2.0+**。API 形状版本 `2.0`：同一主版本内保证二进制向后兼容（只新增，不修改/删除既有签名）。
+适用于 WooHolograms **1.3.0+**。API 形状版本 `2.0`：同一主版本内保证二进制向后兼容（只新增，不修改/删除既有签名）。
 
 ## 引入依赖
 
@@ -12,7 +12,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly("com.oolongho:wooholograms-api:1.2.0")
+    compileOnly("com.oolongho:wooholograms-api:1.3.0")
 }
 ```
 
@@ -199,6 +199,14 @@ api.animations().register(new ReverseAnimation());
 ```
 
 > 注意：插件重载（`/wh reload`）会重建动画表。第三方插件应监听 `HologramsLoadedEvent` 并在其中重新注册。
+
+## 运行时能力
+
+- Hologram.batch(Runnable)：合并多个属性/结构修改，只触发一次重建和保存标记。
+- HologramBuilder.page(...)：切换活动页面；后续 line/lines 写入该页面。
+- HologramBuilder.rotateEvery(ticks)：按玩家页面状态自动轮播，0 表示关闭。
+- HologramApi.displayData()：发布排行榜等外部数据，文本中使用 {board:name:1}。
+- /wh save|validate|stats|restore|undo|redo：维护、校验、统计、恢复与编辑历史。
 
 ## 兼容层
 

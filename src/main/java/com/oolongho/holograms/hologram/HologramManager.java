@@ -6,6 +6,7 @@ import com.oolongho.holograms.api.event.HologramCreateEvent;
 import com.oolongho.holograms.api.event.HologramDeleteEvent;
 import com.oolongho.holograms.api.event.HologramsLoadedEvent;
 import com.oolongho.holograms.storage.HologramStorage;
+import com.oolongho.holograms.storage.EditHistory;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
@@ -13,6 +14,9 @@ import com.oolongho.holograms.util.SchedulerUtil;
 import com.oolongho.holograms.util.SchedulerUtil.TaskHandle;
 
 import java.util.*;
+import com.oolongho.holograms.visibility.SpatialIndex;
+import com.oolongho.holograms.visibility.ViewerSession;
+import com.oolongho.holograms.storage.YamlHologramStorage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -24,19 +28,62 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public class HologramManager implements com.oolongho.holograms.api.hologram.HologramRegistry {
 
-    private static final long TELEPORT_DELAY_TICKS = 20L;
+    private final SpatialIndex<Hologram> index = new SpatialIndex<>();
+    private final Map<UUID, ViewerSession> sessions = new ConcurrentHashMap<>();
+    private volatile ViewerSession.Settings settings;
+    private long ticks;
+
+    public void reindex(Hologram hologram) {
+        if (holograms.get(hologram.getName()) != hologram) return;
+        Location origin = hologram.getLocation();
+        if (origin == null || origin.getWorld() == null || !hologram.isEnabled()) index.remove(hologram);
+        else index.put(hologram, origin.getWorld().getName(), origin.getX(), origin.getZ(), hologram.getDisplayRange());
+    }
+
+    public void track(Player player, Hologram hologram, boolean shown) {
+        if (shown) sessions.computeIfAbsent(player.getUniqueId(), ignored -> new ViewerSession()).track(hologram, true);
+        else {
+            ViewerSession session = sessions.get(player.getUniqueId());
+            if (session != null) session.track(hologram, false);
+        }
+    }
+
+    public void resetTimers(Hologram hologram) {
+        for (UUID viewer : hologram.getViewers()) {
+            ViewerSession session = sessions.get(viewer);
+            if (session != null) session.track(hologram, true);
+        }
+    }
+
+    public long entityCount(Hologram hologram) {
+        return entityIdIndex.values().stream().filter(entry -> entry.page().getParent() == hologram).count();
+    }
+
+    public int entityCount() { return entityIdIndex.size(); }
+
+    public int sessions() {
+        return sessions.size();
+    }
+
+    public void deleteIfCurrent(Hologram hologram) {
+        deleteIfCurrent(hologram, -1);
+    }
     private static final int MAX_NAME_LENGTH = 50;
 
     private final WooHolograms plugin;
     private final HologramStorage storage;
+    private final EditHistory history;
+
+    public EditHistory history() { return history; }
 
     private final Map<String, Hologram> holograms;
 
     private final Map<String, List<Hologram>> hologramsByWorld;
 
-    private final Map<Integer, Hologram> entityIdIndex;
+    public record Target(HologramPage page, HologramLine line) {}
+    private final Map<Integer, Target> entityIdIndex;
 
-    private final ConcurrentHashMap<UUID, Long> clickCooldowns = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<String, Long>> clickCooldowns = new ConcurrentHashMap<>();
 
     // 更新任务
     private TaskHandle updateTaskHandle;
@@ -55,6 +102,7 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
     public HologramManager(WooHolograms plugin, HologramStorage storage) {
         this.plugin = plugin;
         this.storage = storage;
+        this.history = new EditHistory(this);
         this.holograms = new ConcurrentHashMap<>();
         this.hologramsByWorld = new ConcurrentHashMap<>();
         this.entityIdIndex = new ConcurrentHashMap<>();
@@ -92,7 +140,7 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
     }
 
     public Hologram createHologram(String name, Location location, boolean saveToFile) {
-        if (!isValidName(name)) {
+        if (!isValidName(name) || exists(name) || saveToFile && storage.exists(name)) {
             return null;
         }
 
@@ -115,23 +163,47 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
         HologramCreateEvent event = new HologramCreateEvent(hologram);
         Bukkit.getPluginManager().callEvent(event);
 
-        if (event.isCancelled()) {
-            return null;
-        }
-
-        if (holograms.putIfAbsent(name, hologram) != null) {
+        if (event.isCancelled() || holograms.putIfAbsent(name, hologram) != null) {
+            hologram.destroy();
             return null;
         }
 
         addToWorldCache(hologram);
-
+        hologram.save();
         showToNearby(hologram);
 
         return hologram;
     }
 
+    public boolean importHologram(Hologram candidate) {
+        String id = candidate.getName();
+        Location location = candidate.getLocation();
+        int maximum = plugin.getConfigManager().getMaxHologramsPerWorld();
+        if (location == null || location.getWorld() == null || !isValidName(id) || exists(id) || storage.exists(id)
+                || maximum > 0 && getHologramsInWorld(location.getWorld().getName()).size() >= maximum) return false;
+        HologramCreateEvent event = new HologramCreateEvent(candidate);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled() || holograms.putIfAbsent(id, candidate) != null) return false;
+        candidate.save();
+        if (!storage.save(candidate)) {
+            holograms.remove(id, candidate);
+            return false;
+        }
+        addToWorldCache(candidate);
+        return true;
+    }
+
     public Hologram cloneHologram(String sourceName, String targetName, Location location, boolean temp) {
-        Hologram source = holograms.get(sourceName);
+        return cloneHologram(holograms.get(sourceName), targetName, location, temp, null);
+    }
+
+    public Hologram preview(Hologram source, Player viewer, Location location) {
+        Hologram preview = cloneHologram(source, "preview_" + UUID.randomUUID(), location, true, viewer);
+        if (preview != null) scheduleDeletion(preview, 200);
+        return preview;
+    }
+
+    private Hologram cloneHologram(Hologram source, String targetName, Location location, boolean temp, Player viewer) {
         if (source == null) {
             return null;
         }
@@ -140,20 +212,26 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
             location = source.getLocation();
         }
 
+        if (!isValidName(targetName) || location == null || location.getWorld() == null || exists(targetName) || !temp && storage.exists(targetName)
+                || plugin.getConfigManager().getMaxHologramsPerWorld() > 0
+                && getHologramsInWorld(location.getWorld().getName()).size() >= plugin.getConfigManager().getMaxHologramsPerWorld()) return null;
         Hologram cloned = source.clone(targetName, location, temp);
+        if (viewer != null) {
+            cloned.setDefaultVisibleState(false);
+            cloned.addFlags(com.oolongho.holograms.api.hologram.EnumFlag.DISABLE_ACTIONS);
+            cloned.setShowPlayer(viewer);
+        }
         cloned.setStorage(storage);
 
         HologramCreateEvent event = new HologramCreateEvent(cloned);
         Bukkit.getPluginManager().callEvent(event);
 
-        if (event.isCancelled()) {
+        if (event.isCancelled() || holograms.putIfAbsent(targetName, cloned) != null) {
+            cloned.destroy();
             return null;
         }
 
-        if (holograms.putIfAbsent(targetName, cloned) != null) {
-            return null;
-        }
-
+        cloned.save();
         addToWorldCache(cloned);
         showToNearby(cloned);
 
@@ -271,9 +349,17 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      * @return 是否成功删除
      */
     public boolean deleteHologram(String name) {
-        Hologram hologram = holograms.remove(name);
-        if (hologram == null) {
-            return false;
+        Hologram hologram = holograms.get(name);
+        return hologram != null && deleteIfCurrent(hologram, -1);
+    }
+
+    public boolean deleteIfCurrent(Hologram hologram, long revision) {
+        String name = hologram.getName();
+        synchronized (hologram.getStateLock()) {
+            if (holograms.get(name) != hologram || revision >= 0 && revision != hologram.revision()) return false;
+            if (hologram.isSaveToFile() && !storage.delete(name)) return false;
+            if (!holograms.remove(name, hologram)) return false;
+            if (hologram.isPersistent()) history.forget(name);
         }
 
         removeFromWorldCache(hologram);
@@ -282,8 +368,6 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
         Bukkit.getPluginManager().callEvent(event);
 
         hologram.destroy();
-
-        storage.delete(name);
 
         return true;
     }
@@ -356,17 +440,13 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      *
      * 注意：只保存 isDirty==true 的 hologram，避免对未变更的 hologram 进行无差别覆盖，
      * 保留用户在停服期间对 yml 的手动编辑。
-     * clearDirty 在 save 成功后执行，避免保存失败导致修改永久丢失。
      */
     public void flushAllSync() {
-        stopFlushTask();
         int count = 0;
         for (Hologram hologram : holograms.values()) {
             if (!hologram.isDirty()) continue;
-            if (storage.save(hologram)) {
-                hologram.clearDirty();
-                count++;
-            }
+            if (storage.save(hologram)) count++;
+            else if (storage instanceof YamlHologramStorage yaml) yaml.recover(hologram);
         }
         int finalCount = count;
         plugin.getLogger().info(() -> "已保存 " + finalCount + " 个全息图");
@@ -400,34 +480,71 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
 
     /**
      * 异步批量保存所有 dirty 全息图
-     * clearDirty 在 saveAsync 快照构建成功后执行，避免快照失败导致修改永久丢失。
      */
     private void flushDirty() {
         for (Hologram hologram : holograms.values()) {
-            if (hologram.isDirty() && storage.saveAsync(hologram)) {
-                hologram.clearDirty();
-            }
+            if (hologram.isDirty()) storage.saveAsync(hologram);
         }
     }
 
-    /**
-     * 重载所有全息图
-     *
-     * 注意：不保存内存状态到磁盘，直接销毁后从 yml 重新加载。
-     * 对齐 DecentHolograms 和 FancyHolograms 的 reload 语义，
-     * 保留用户对 yml 的手动编辑。
-     */
     public void reload() {
-        stopUpdateTask();
-        stopFlushTask();
+        reload(null);
+    }
 
-        for (Hologram hologram : holograms.values()) {
-            hologram.destroy();
+    public List<String> reload(String only) {
+        YamlHologramStorage yaml = (YamlHologramStorage) storage;
+        List<String> failed = new ArrayList<>();
+        Set<String> ids = new TreeSet<>();
+        if (only == null) {
+            ids.addAll(yaml.ids());
+            ids.addAll(holograms.keySet());
+        } else ids.add(only);
+        for (String id : ids) {
+            try {
+                Hologram old = holograms.get(id);
+                if (!isValidName(id)) throw new IllegalArgumentException(id);
+                if (old != null && !old.isSaveToFile()) continue;
+                if (old != null && old.isDirty() && !storage.save(old)) {
+                    failed.add(id);
+                    continue;
+                }
+                if (old != null && !yaml.changed(id)) continue;
+                if (!storage.exists(id)) {
+                    yaml.forget(id);
+                    history.forget(id);
+                    if (old != null) removeHologram(id);
+                    else failed.add(id);
+                    continue;
+                }
+                Hologram next = storage.load(id);
+                if (next == null) {
+                    if (old == null && yaml.defer(id)) continue;
+                    failed.add(id);
+                    continue;
+                }
+                replace(next);
+            } catch (Exception failure) {
+                failed.add(id);
+                plugin.getLogger().warning(id + ": " + failure);
+            }
         }
-        holograms.clear();
-        hologramsByWorld.clear();
-        entityIdIndex.clear();
-        loadAll();
+        Bukkit.getPluginManager().callEvent(new HologramsLoadedEvent(new ArrayList<>(holograms.values())));
+        restartTasks();
+        return failed;
+    }
+
+    public void replace(Hologram next) {
+        removeHologram(next.getName());
+        next.setStorage(storage);
+        holograms.put(next.getName(), next);
+        addToWorldCache(next);
+        showToNearby(next);
+    }
+
+    public void restartTasks() {
+        startUpdateTask();
+        startFlushTask();
+        sessions.values().forEach(ViewerSession::invalidate);
     }
 
     /**
@@ -445,6 +562,8 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
         hologramsByWorld.clear();
         entityIdIndex.clear();
         clickCooldowns.clear();
+        sessions.clear();
+        index.clear();
     }
 
     /*
@@ -457,104 +576,27 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      * @param hologram 全息图
      */
     private void showToNearby(Hologram hologram) {
-        if (!hologram.isEnabled()) {
-            return;
-        }
-
-        Location location = hologram.getLocation();
-        if (location == null || location.getWorld() == null) {
-            return;
-        }
-
-        double displayRange = hologram.getDisplayRange();
-        for (Player player : location.getWorld().getPlayers()) {
-            if (!hologram.isVisible(player) && player.getLocation().distanceSquared(location) <= displayRange * displayRange) {
-                hologram.show(player, 0);
-            }
+        if (hologram.isEnabled() && hologram.getPages().stream().anyMatch(page -> !page.isEmpty())) {
+            sessions.values().forEach(ViewerSession::invalidate);
         }
     }
 
-    /*
-     * 玩家事件处理
-     */
-
-    /**
-     * 玩家加入时显示附近全息图
-     * 
-     * @param player 玩家
-     */
     public void onPlayerJoin(Player player) {
-        List<Hologram> worldHolograms = hologramsByWorld.get(player.getWorld().getName());
-        if (worldHolograms == null) {
-            return;
-        }
-        for (Hologram hologram : worldHolograms) {
-            if (hologram.isEnabled()) {
-                Location loc = hologram.getLocation();
-                if (loc != null) {
-                    double displayRange = hologram.getDisplayRange();
-                    if (player.getLocation().distanceSquared(loc) <= displayRange * displayRange) {
-                        hologram.show(player, 0);
-                    }
-                }
-            }
-        }
+        if (player.isOnline()) sessions.computeIfAbsent(player.getUniqueId(), ignored -> new ViewerSession()).invalidate();
     }
 
-    /**
-     * 玩家离开时移除查看者
-     * 
-     * @param player 玩家
-     */
     public void onPlayerQuit(Player player) {
-        for (Hologram hologram : holograms.values()) {
-            hologram.onQuit(player);
-        }
+        sessions.remove(player.getUniqueId());
+        for (Hologram hologram : holograms.values()) hologram.onQuit(player);
         clickCooldowns.remove(player.getUniqueId());
+        com.oolongho.holograms.util.PlaceholderUtil.clear(player.getUniqueId());
     }
 
-    /**
-     * 玩家传送时更新可见性
-     * 
-     * @param player 玩家
-     */
     public void onPlayerTeleport(Player player) {
-        for (Hologram hologram : holograms.values()) {
-            if (hologram.isVisible(player)) {
-                hologram.hide(player);
-            }
-        }
-
-        SchedulerUtil.runTaskLater(player, () -> {
-            if (!player.isOnline()) {
-                return;
-            }
-            List<Hologram> worldHolograms = hologramsByWorld.get(player.getWorld().getName());
-            if (worldHolograms != null) {
-                for (Hologram hologram : worldHolograms) {
-                    if (hologram.isEnabled()) {
-                        Location loc = hologram.getLocation();
-                        if (loc != null) {
-                            double displayRange = hologram.getDisplayRange();
-                            if (player.getLocation().distanceSquared(loc) <= displayRange * displayRange) {
-                                hologram.show(player, 0);
-                            }
-                        }
-                    }
-                }
-            }
-        }, TELEPORT_DELAY_TICKS);
+        for (Hologram hologram : getVisibleHolograms(player)) hologram.hide(player);
+        onPlayerJoin(player);
     }
 
-    /*
-     * 世界事件处理
-     */
-
-    /**
-     * 世界加载时显示全息图，并加载因世界未加载而暂存的全息图
-     * 
-     * @param worldName 世界名称
-     */
     public void onWorldLoad(String worldName) {
         // 加载因世界未加载而暂存的全息图
         if (storage instanceof com.oolongho.holograms.storage.YamlHologramStorage yamlStorage) {
@@ -572,8 +614,10 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
         }
 
         // 统一显示该世界所有全息图（包括刚恢复的 pending 和世界重载后需要重新显示的）
+        var world = Bukkit.getWorld(worldName);
+        if (world == null) return;
         for (Hologram hologram : getHologramsInWorld(worldName)) {
-            showToNearby(hologram);
+            hologram.worldLoaded(world);
         }
     }
 
@@ -584,6 +628,9 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      */
     public void onWorldUnload(String worldName) {
         for (Hologram hologram : getHologramsInWorld(worldName)) {
+            hologram.bind(null);
+            if (hologram.isDirty() && !storage.save(hologram) && storage instanceof YamlHologramStorage yaml) yaml.recover(hologram);
+            index.remove(hologram);
             hologram.hideAll();
         }
     }
@@ -601,7 +648,12 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
             updateTaskHandle = null;
         }
 
-        long interval = plugin.getConfigManager().getUpdateInterval();
+        var config = plugin.getConfig();
+        double movement = Math.max(0, config.getDouble("visibility.movement-threshold", 0.5));
+        settings = new ViewerSession.Settings(Math.max(1, config.getInt("visibility.check-interval", 5)),
+                Math.max(1, config.getInt("visibility.stationary-check-interval", 40)), movement * movement,
+                Math.max(0, config.getDouble("visibility.hide-distance-buffer", 3)));
+        long interval = Math.max(1, plugin.getConfigManager().getUpdateInterval());
 
         if (interval <= 0) {
             return;
@@ -625,123 +677,29 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      * 负责更新动画和占位符，以及视距检测
      */
     private void updateTick() {
-        plugin.getAnimationManager().tick();
-
-        // 全局任务周期，作为每全息图 update-interval 节流的推进步长
-        int deltaTicks = (int) plugin.getConfigManager().getUpdateInterval();
-
-        for (Hologram hologram : holograms.values()) {
-            if (!hologram.isEnabled()) {
-                continue;
-            }
-
-            hologram.tickUpdate(deltaTicks);
-        }
-
-        updateVisibilityForAllPlayers();
-    }
-    
-    private void updateVisibilityForAllPlayers() {
-        for (Map.Entry<String, List<Hologram>> entry : hologramsByWorld.entrySet()) {
-            updateVisibilityForWorld(entry.getKey(), entry.getValue());
-        }
-    }
-
-    private void updateVisibilityForWorld(String worldName, List<Hologram> worldHolograms) {
-        org.bukkit.World world = Bukkit.getWorld(worldName);
-        if (world == null || worldHolograms.isEmpty()) {
-            return;
-        }
-
-        List<Player> players = new ArrayList<>(world.getPlayers());
-        if (players.isEmpty()) {
-            return;
-        }
-
-        PlayerPositions playerPositions = cachePlayerPositions(players);
-        updateHologramsVisibility(players, playerPositions, worldHolograms);
-    }
-
-    private PlayerPositions cachePlayerPositions(List<Player> players) {
-        double[] playerX = new double[players.size()];
-        double[] playerY = new double[players.size()];
-        double[] playerZ = new double[players.size()];
-
-        for (int i = 0; i < players.size(); i++) {
-            Location pLoc = players.get(i).getLocation();
-            playerX[i] = pLoc.getX();
-            playerY[i] = pLoc.getY();
-            playerZ[i] = pLoc.getZ();
-        }
-
-        return new PlayerPositions(playerX, playerY, playerZ);
-    }
-
-    private void updateHologramsVisibility(List<Player> players, PlayerPositions playerPositions, List<Hologram> worldHolograms) {
-        for (Hologram hologram : worldHolograms) {
-            if (!hologram.isEnabled()) {
-                continue;
-            }
-
-            Location holoLoc = hologram.getLocation();
-            if (holoLoc == null) {
-                continue;
-            }
-
-            updateSingleHologramVisibility(players, playerPositions, hologram, holoLoc);
-        }
-    }
-
-    private void updateSingleHologramVisibility(List<Player> players, PlayerPositions playerPositions, Hologram hologram, Location holoLoc) {
-        double hx = holoLoc.getX();
-        double hy = holoLoc.getY();
-        double hz = holoLoc.getZ();
-        double displayRangeSq = hologram.getDisplayRange() * hologram.getDisplayRange();
-
-        for (int i = 0; i < players.size(); i++) {
-            Player player = players.get(i);
-            if (!player.isOnline()) {
-                continue;
-            }
-
-            boolean inRange = isInRange(playerPositions, i, hx, hy, hz, displayRangeSq);
-            updatePlayerVisibility(player, hologram, inRange);
-        }
-    }
-
-    private boolean isInRange(PlayerPositions playerPositions, int playerIndex, double hx, double hy, double hz, double displayRangeSq) {
-        double dx = playerPositions.x[playerIndex] - hx;
-        double dy = playerPositions.y[playerIndex] - hy;
-        double dz = playerPositions.z[playerIndex] - hz;
-        return dx * dx + dy * dy + dz * dz <= displayRangeSq;
-    }
-
-    private void updatePlayerVisibility(Player player, Hologram hologram, boolean inRange) {
-        boolean isVisible = hologram.isVisible(player);
-
-        if (inRange && !isVisible) {
-            SchedulerUtil.runTask(player, () -> hologram.show(player, 0));
-        } else if (!inRange && isVisible) {
-            SchedulerUtil.runTask(player, () -> hologram.hide(player));
-        }
-    }
-
-    /**
-     * 玩家位置缓存，避免在距离计算中重复调用 Location 方法
-     */
-    private static class PlayerPositions {
-        final double[] x;
-        final double[] y;
-        final double[] z;
-
-        PlayerPositions(double[] x, double[] y, double[] z) {
-            this.x = x;
-            this.y = y;
-            this.z = z;
+        int step = (int) Math.max(1, plugin.getConfigManager().getUpdateInterval());
+        plugin.getAnimationManager().tick(step);
+        long now = ticks += step;
+        com.oolongho.holograms.util.PlaceholderUtil.tick(now);
+        if (holograms.isEmpty()) return;
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            UUID id = player.getUniqueId();
+            ViewerSession session = sessions.computeIfAbsent(id, ignored -> new ViewerSession());
+            if (!session.due(now, index.revision()) || !session.pending.compareAndSet(false, true)) continue;
+            SchedulerUtil.onPlayer(player, () -> {
+                try {
+                    if (sessions.get(id) == session) session.tick(player, index, now, settings);
+                } catch (RuntimeException failure) {
+                    plugin.getLogger().log(java.util.logging.Level.WARNING, "Viewer " + id, failure);
+                } finally {
+                    session.pending.set(false);
+                }
+            });
         }
     }
 
     private void addToWorldCache(Hologram hologram) {
+        reindex(hologram);
         Location loc = hologram.getLocation();
         if (loc == null || loc.getWorld() == null) {
             return;
@@ -750,6 +708,7 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
     }
 
     private void removeFromWorldCache(Hologram hologram) {
+        index.remove(hologram);
         Location loc = hologram.getLocation();
         if (loc == null || loc.getWorld() == null) {
             return;
@@ -786,15 +745,19 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
      * @return 是否处理成功
      */
     public boolean handleClick(Player player, int entityId, com.oolongho.holograms.api.action.ClickType clickType) {
-        Hologram hologram = entityIdIndex.get(entityId);
+        Hologram hologram = getHologramByEntityId(entityId);
         if (hologram != null && hologram.isVisible(player)) {
             return hologram.onClick(player, entityId, clickType);
         }
         return false;
     }
 
-    public void registerEntityId(int entityId, Hologram hologram) {
-        entityIdIndex.put(entityId, hologram);
+    public Target target(int entityId) {
+        return entityIdIndex.get(entityId);
+    }
+
+    public void registerEntityId(int entityId, HologramPage page, HologramLine line) {
+        entityIdIndex.put(entityId, new Target(page, line));
     }
 
     public void unregisterEntityId(int entityId) {
@@ -802,27 +765,32 @@ public class HologramManager implements com.oolongho.holograms.api.hologram.Holo
     }
 
     public void unregisterHologramEntityIds(Hologram hologram) {
-        entityIdIndex.values().removeIf(h -> h == hologram);
+        entityIdIndex.values().removeIf(target -> target.page().getParent() == hologram);
     }
 
     public Hologram getHologramByEntityId(int entityId) {
-        return entityIdIndex.get(entityId);
+        Target target = target(entityId);
+        return target == null ? null : target.page().getParent();
     }
 
     public boolean checkAndSetCooldown(Player player) {
-        long cooldownMs = plugin.getConfigManager().getClickCooldownMs();
-        if (cooldownMs <= 0) return false;
-        UUID playerId = player.getUniqueId();
-        long now = System.currentTimeMillis();
-        Boolean[] onCooldown = {false};
-        clickCooldowns.compute(playerId, (id, lastClick) -> {
-            if (lastClick != null && now - lastClick < cooldownMs) {
-                onCooldown[0] = true;
-                return lastClick;
-            }
-            return now;
-        });
-        return onCooldown[0];
+        return checkAndSetCooldown(player, "*");
+    }
+
+    public boolean checkAndSetCooldown(Player player, String key) {
+        return checkAndSetCooldown(player, key, plugin.getConfigManager().getClickCooldownMs());
+    }
+
+    public boolean checkAndSetCooldown(Player player, String key, long duration) {
+        if (duration <= 0) return false;
+        long now = System.nanoTime() / 1_000_000;
+        Map<String, Long> times = clickCooldowns.computeIfAbsent(player.getUniqueId(), ignored -> new HashMap<>());
+        synchronized (times) {
+            if (times.getOrDefault(key, Long.MIN_VALUE) > now) return true;
+            if (times.size() >= 64) times.values().removeIf(expiry -> expiry <= now);
+            times.put(key, now + duration);
+            return false;
+        }
     }
 
     /*

@@ -38,8 +38,8 @@ public class DeleteCommand extends Subcommand {
             return true;
         }
 
-        plugin.getHologramManager().deleteHologram(name);
-        plugin.getMessages().send(sender, "delete.success", "name", name);
+        if (plugin.getHologramManager().deleteHologram(name)) plugin.getMessages().send(sender, "delete.success", "name", name);
+        else plugin.getMessages().send(sender, "cmd.failed-ids", "ids", name);
         return true;
     }
 

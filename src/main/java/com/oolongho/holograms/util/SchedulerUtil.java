@@ -27,7 +27,7 @@ public final class SchedulerUtil {
     public static void initialize(WooHolograms plugin) {
         SchedulerUtil.plugin = plugin;
         try {
-            Class.forName("io.papermc.paper.threadedregions.scheduler.RegionScheduler");
+            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
             folia = true;
         } catch (ClassNotFoundException e) {
             folia = false;
@@ -49,6 +49,14 @@ public final class SchedulerUtil {
      * @param player 玩家上下文
      * @param task   要执行的任务
      */
+    public static void onPlayer(Player player, Runnable task) {
+        if (!isFolia() && Bukkit.isPrimaryThread() || isFolia() && Bukkit.isOwnedByCurrentRegion(player)) {
+            task.run();
+        } else if (plugin.isEnabled()) {
+            runTask(player, task);
+        }
+    }
+
     public static void runTask(Player player, Runnable task) {
         if (isFolia()) {
             player.getScheduler().run(plugin, t -> task.run(), null);
@@ -82,7 +90,7 @@ public final class SchedulerUtil {
     public static TaskHandle runTaskLater(Player player, Runnable task, long delayTicks) {
         if (isFolia()) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduledTask =
-                    player.getScheduler().runDelayed(plugin, t -> task.run(), null, delayTicks);
+                    player.getScheduler().runDelayed(plugin, t -> task.run(), null, Math.max(1L, delayTicks));
             return new TaskHandle(scheduledTask, true);
         } else {
             BukkitTask bukkitTask = Bukkit.getScheduler().runTaskLater(plugin, task, delayTicks);
@@ -99,7 +107,7 @@ public final class SchedulerUtil {
     public static TaskHandle runTaskLater(Runnable task, long delayTicks) {
         if (isFolia()) {
             io.papermc.paper.threadedregions.scheduler.ScheduledTask scheduledTask =
-                    Bukkit.getGlobalRegionScheduler().runDelayed(plugin, t -> task.run(), delayTicks);
+                    Bukkit.getGlobalRegionScheduler().runDelayed(plugin, t -> task.run(), Math.max(1L, delayTicks));
             return new TaskHandle(scheduledTask, true);
         } else {
             BukkitTask bukkitTask = Bukkit.getScheduler().runTaskLater(plugin, task, delayTicks);

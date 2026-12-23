@@ -27,13 +27,17 @@ public final class LegacyEntityPacketHelper implements EntityPacketHelper {
                                           Set<net.minecraft.world.entity.Relative> relatives,
                                           boolean onGround) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        buf.writeVarInt(entityId);
-        buf.writeDouble(x);
-        buf.writeDouble(y);
-        buf.writeDouble(z);
-        buf.writeByte((byte) (yaw * 256.0F / 360.0F));
-        buf.writeByte((byte) (pitch * 256.0F / 360.0F));
-        buf.writeBoolean(onGround);
-        return ClientboundTeleportEntityPacket.STREAM_CODEC.decode(buf);
+        try {
+            buf.writeVarInt(entityId);
+            buf.writeDouble(x);
+            buf.writeDouble(y);
+            buf.writeDouble(z);
+            buf.writeByte((byte) (yaw * 256.0F / 360.0F));
+            buf.writeByte((byte) (pitch * 256.0F / 360.0F));
+            buf.writeBoolean(onGround);
+            return ClientboundTeleportEntityPacket.STREAM_CODEC.decode(buf);
+        } finally {
+            buf.release();
+        }
     }
 }

@@ -17,6 +17,8 @@ import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
+import com.oolongho.holograms.util.SchedulerUtil;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
@@ -38,7 +40,85 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     private Location location;
     private volatile boolean enabled;
     private boolean saveToFile;
-    private volatile boolean dirty = false;
+    private final AtomicLong revision = new AtomicLong();
+    private final AtomicLong persisted = new AtomicLong();
+    private volatile boolean destroyed;
+    private io.papermc.paper.threadedregions.scheduler.ScheduledTask followTask;
+
+    public void bind(org.bukkit.entity.Entity entity) {
+        synchronized (visibilityMutex) {
+            if (followTask != null) followTask.cancel();
+            followTask = null;
+            if (entity == null || destroyed) return;
+            WooHolograms plugin = WooHolograms.getInstance();
+            followTask = entity.getScheduler().runAtFixedRate(plugin, task -> {
+                synchronized (visibilityMutex) {
+                    if (destroyed || followTask != task) { task.cancel(); return; }
+                    Location next = entity.getLocation().add(0, entity.getHeight() + 0.35, 0);
+                    if (location == null || location.getWorld() != next.getWorld() || location.distanceSquared(next) > 0.0025) {
+                        teleport(next);
+                    }
+                }
+            }, null, 1, Math.max(1, plugin.getConfig().getInt("render.follow-interval", 3)));
+        }
+    }
+    private int batchDepth;
+    private boolean rebuild;
+    private boolean metadata;
+    private boolean layout;
+    private boolean structure;
+    private boolean modified;
+
+    @Override
+    public void batch(Runnable changes) {
+        synchronized (visibilityMutex) {
+            beginBatch();
+            try {
+                changes.run();
+            } finally {
+                endBatch();
+            }
+        }
+    }
+
+    public void beginBatch() {
+        batchDepth++;
+    }
+
+    public boolean batching() {
+        return batchDepth > 0;
+    }
+
+    public void structureChanged() {
+        structure = true;
+        save();
+    }
+
+    public void endBatch() {
+        if (batchDepth <= 0) throw new IllegalStateException("No active batch");
+        if (--batchDepth != 0) return;
+        boolean refreshStructure = structure;
+        boolean refreshLayout = layout;
+        boolean refreshAll = rebuild;
+        boolean refreshMetadata = metadata;
+        if (modified) save();
+        modified = rebuild = metadata = layout = structure = false;
+        if (refreshStructure) {
+            for (HologramPage page : pages) page.onLoadComplete();
+        } else {
+            if (refreshLayout) realignLines();
+            if (refreshAll) refreshAllViewers();
+            else if (refreshMetadata) updateDisplayPropertiesAllViewers();
+        }
+    }
+
+    public boolean isDestroyed() {
+        return destroyed;
+    }
+
+    private void invalidateVisibility() {
+        if (storage != null && !destroyed) WooHolograms.getInstance().getHologramManager().reindex(this);
+    }
 
     // 显示设置
     private volatile double displayRange;
@@ -78,6 +158,28 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     private volatile double lineHeight;
 
     // 权限
+    private volatile com.oolongho.holograms.action.InteractionSettings interaction = com.oolongho.holograms.action.InteractionSettings.DEFAULT;
+    public com.oolongho.holograms.action.InteractionSettings interaction() { return interaction; }
+    public void interaction(com.oolongho.holograms.action.InteractionSettings value) {
+        interaction = value;
+        if (storage != null) structureChanged();
+    }
+
+    private int moveDuration = -1;
+    public int moveDuration() { return moveDuration; }
+    public void moveDuration(int ticks) { moveDuration = Math.clamp(ticks, -1, 59); }
+
+    private java.util.List<java.util.Map<?, ?>> conditions = java.util.List.of();
+
+    public void conditions(java.util.List<java.util.Map<?, ?>> rules) { conditions = rules; }
+    public java.util.List<java.util.Map<?, ?>> conditions() { return conditions; }
+    private int rotationTicks;
+    @Override public int rotationTicks() { return rotationTicks; }
+    @Override public void rotateEvery(int interval) {
+        rotationTicks = Math.max(0, interval);
+        if (storage != null) WooHolograms.getInstance().getHologramManager().resetTimers(this);
+        save();
+    }
     private String permission;
 
     // 标志
@@ -212,33 +314,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param location 新位置
      */
     public void setLocation(Location location) {
-        synchronized (visibilityMutex) {
-            // 移动事件（可取消）
-            HologramMoveEvent moveEvent = new HologramMoveEvent(this, this.location, location);
-            Bukkit.getPluginManager().callEvent(moveEvent);
-            if (moveEvent.isCancelled()) {
-                return;
-            }
-
-            String oldWorldName = this.location != null && this.location.getWorld() != null
-                    ? this.location.getWorld().getName() : null;
-            String newWorldName = location != null && location.getWorld() != null
-                    ? location.getWorld().getName() : null;
-
-            this.location = location != null ? location.clone() : null;
-
-            if (oldWorldName != null && !oldWorldName.equals(newWorldName)) {
-                hideAll();
-                WooHolograms.getInstance().getHologramManager().updateWorldCache(this, oldWorldName);
-            }
-
-            realignLines();
-            teleportClickableEntitiesAll();
-
-            if (oldWorldName != null && !oldWorldName.equals(newWorldName) && newWorldName != null) {
-                showToNearby();
-            }
-        }
+        teleport(location);
     }
 
     /**
@@ -279,6 +355,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setSaveToFile(boolean saveToFile) {
         this.saveToFile = saveToFile;
+        save();
     }
 
     /*
@@ -300,7 +377,10 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param displayRange 显示范围
      */
     public void setDisplayRange(double displayRange) {
+        if (!Double.isFinite(displayRange) || displayRange < 0) throw new IllegalArgumentException("display-range");
         this.displayRange = displayRange;
+        invalidateVisibility();
+        save();
     }
 
     /**
@@ -318,7 +398,9 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param updateRange 更新范围
      */
     public void setUpdateRange(double updateRange) {
+        if (!Double.isFinite(updateRange) || updateRange < 0) throw new IllegalArgumentException("update-range");
         this.updateRange = updateRange;
+        save();
     }
 
     /**
@@ -336,9 +418,12 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param updateInterval 更新间隔（tick，0 = 禁用自动刷新）
      */
     public void setUpdateInterval(int updateInterval) {
+        if (updateInterval < 0) throw new IllegalArgumentException("update-interval");
         this.updateInterval = updateInterval;
         // 重置节流计时，新间隔立即生效
         this.updateTicksRemaining = 0;
+        if (storage != null) WooHolograms.getInstance().getHologramManager().resetTimers(this);
+        save();
     }
 
     /**
@@ -380,6 +465,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.facing = facing;
             refreshAllViewers();
         }
+        save();
     }
 
     /**
@@ -403,6 +489,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.pitch = pitch;
             refreshAllViewers();
         }
+        save();
     }
 
     /**
@@ -424,6 +511,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.billboard = billboard;
             refreshAllViewers();
         }
+        save();
     }
 
     /**
@@ -445,6 +533,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.doubleSided = doubleSided;
             refreshAllViewers();
         }
+        save();
     }
 
     public TextAlignment getAlignment() {
@@ -456,6 +545,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.alignment = alignment != null ? alignment : TextAlignment.LEFT;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public int getBackgroundAlpha() {
@@ -467,6 +557,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.backgroundAlpha = Math.max(0, Math.min(255, backgroundAlpha));
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public int getBackgroundColor() {
@@ -478,6 +569,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.backgroundColor = backgroundColor & 0xFFFFFF; // 只保留 RGB 部分
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public int getLineWidth() {
@@ -489,6 +581,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.lineWidth = Math.max(1, lineWidth);
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     // ==================== Display Entity 全局属性方法 ====================
@@ -512,6 +605,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.scaleZ = z;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public double getTranslationX() {
@@ -533,6 +627,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.translationZ = z;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public float getShadowRadius() {
@@ -544,6 +639,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.shadowRadius = shadowRadius;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public float getShadowStrength() {
@@ -555,6 +651,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.shadowStrength = shadowStrength;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public int getGlowColor() {
@@ -566,6 +663,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.glowColor = glowColor;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public Brightness getBrightness() {
@@ -577,6 +675,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.brightness = brightness;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public boolean isChromaBackground() {
@@ -585,9 +684,11 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
     public void setChromaBackground(boolean chromaBackground) {
         synchronized (visibilityMutex) {
+            pages.forEach(HologramPage::invalidateDynamic);
             this.chromaBackground = chromaBackground;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     public boolean isChromaGlow() {
@@ -596,9 +697,11 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
     public void setChromaGlow(boolean chromaGlow) {
         synchronized (visibilityMutex) {
+            pages.forEach(HologramPage::invalidateDynamic);
             this.chromaGlow = chromaGlow;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     /**
@@ -608,10 +711,12 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setChroma(boolean enabled) {
         synchronized (visibilityMutex) {
+            pages.forEach(HologramPage::invalidateDynamic);
             this.chromaBackground = enabled;
             this.chromaGlow = enabled;
             updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     /**
@@ -619,6 +724,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 重新渲染所有行和可点击实体（完整 hide+show，用于类型变化等需要重建的场景）
      */
     public void refreshAllViewers() {
+        if (batching()) { rebuild = true; return; }
         synchronized (visibilityMutex) {
             if (!enabled) {
                 return;
@@ -644,6 +750,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 用于属性编辑后即时刷新，避免 hide+show 的性能开销和闪烁
      */
     public void updateDisplayPropertiesAllViewers() {
+        if (batching()) { metadata = true; return; }
         synchronized (visibilityMutex) {
             if (!enabled) {
                 return;
@@ -680,6 +787,8 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setPermission(String permission) {
         this.permission = permission;
+        invalidateVisibility();
+        save();
     }
 
     /**
@@ -699,7 +808,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @return 是否可以显示
      */
     public boolean canShow(Player player) {
-        return hasPermission(player);
+        return hasPermission(player) && com.oolongho.holograms.visibility.Conditions.matches(conditions, player);
     }
     
     /*
@@ -726,6 +835,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             this.type = type != null ? type : HologramType.TEXT;
             refreshAllViewers();
         }
+        save();
     }
     
     /**
@@ -745,12 +855,14 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     public void setVisible(boolean visible) {
         synchronized (visibilityMutex) {
             this.visible = visible;
+            invalidateVisibility();
             if (visible) {
                 showAll();
             } else {
                 hideAll();
             }
         }
+        save();
     }
     
     /**
@@ -769,6 +881,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setPersistent(boolean persistent) {
         this.persistent = persistent;
+        save();
     }
     
     /**
@@ -787,9 +900,12 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setLineHeight(double lineHeight) {
         synchronized (visibilityMutex) {
+            if (!Double.isFinite(lineHeight) || lineHeight <= 0) throw new IllegalArgumentException("line-height");
             this.lineHeight = lineHeight;
             realignLines();
+            updateDisplayPropertiesAllViewers();
         }
+        save();
     }
 
     /*
@@ -812,6 +928,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param flags 标志数组
      */
     public void addFlags(EnumFlag... flags) {
+        boolean disabled = hasFlag(EnumFlag.DISABLE_ACTIONS);
         if (flags != null) {
             for (EnumFlag flag : flags) {
                 if (flag != null) {
@@ -819,6 +936,8 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
                 }
             }
         }
+        if (disabled != hasFlag(EnumFlag.DISABLE_ACTIONS)) pages.forEach(HologramPage::onLoadComplete);
+        save();
     }
 
     /**
@@ -827,14 +946,18 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param flag 标志
      */
     public void removeFlag(EnumFlag flag) {
-        this.flags.remove(flag);
+        if (this.flags.remove(flag) && flag == EnumFlag.DISABLE_ACTIONS) pages.forEach(HologramPage::onLoadComplete);
+        save();
     }
 
     /**
      * 清除所有标志
      */
     public void clearFlags() {
+        boolean disabled = hasFlag(EnumFlag.DISABLE_ACTIONS);
         this.flags.clear();
+        if (disabled) pages.forEach(HologramPage::onLoadComplete);
+        save();
     }
 
     /**
@@ -920,6 +1043,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     public HologramPage addPage() {
         synchronized (visibilityMutex) {
             HologramPage page = new HologramPage(this, pages.size());
+            save();
             pages.add(page);
             return page;
         }
@@ -944,6 +1068,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
                 }
             }
             
+            save();
             pages.add(page);
             return page;
         }
@@ -964,6 +1089,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
             // 2. 创建新页面
             HologramPage page = new HologramPage(this, index);
+            save();
             pages.add(index, page);
 
             // 3. 更新其他页面的索引
@@ -1009,6 +1135,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
                 }
             }
             
+            save();
             pages.add(index, page);
 
             // 4. 更新其他页面的索引
@@ -1042,6 +1169,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             }
 
             // 2. 移除页面
+            save();
             HologramPage page = pages.remove(index);
             if (page == null) {
                 return null;
@@ -1082,7 +1210,13 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
                     UUID uuid = update.getKey();
                     int newPage = update.getValue();
                     if (newPage == -1) {
-                        show(Bukkit.getPlayer(uuid), 0);
+                        Player viewer = Bukkit.getPlayer(uuid);
+                        viewers.remove(uuid);
+                        viewerPages.remove(uuid);
+                        if (viewer != null) {
+                            WooHolograms.getInstance().getHologramManager().track(viewer, this, false);
+                            SchedulerUtil.onPlayer(viewer, () -> showFirstAvailable(viewer));
+                        }
                     } else {
                         viewerPages.put(uuid, newPage);
                     }
@@ -1109,11 +1243,13 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             for (HologramPage page : pages) {
                 page.destroy();
             }
+            save();
             pages.clear();
 
             viewerPages.clear();
             viewers.clear();
         }
+        save();
     }
 
     /**
@@ -1131,6 +1267,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             }
 
             // 2. 交换页面
+            save();
             Collections.swap(pages, index1, index2);
 
             // 3. 交换索引
@@ -1140,11 +1277,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             page1.setIndex(page2.getIndex());
             page2.setIndex(temp);
 
-            // 4. 交换观看者
-            Set<Player> viewers1 = getViewerPlayers(index1);
-            Set<Player> viewers2 = getViewerPlayers(index2);
-            viewers1.forEach(player -> show(player, index2));
-            viewers2.forEach(player -> show(player, index1));
+            viewerPages.replaceAll((viewer, current) -> current == index1 ? index2 : current == index2 ? index1 : current);
 
             return true;
         }
@@ -1161,45 +1294,45 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @return 是否成功
      */
     public boolean nextPage(Player player) {
+        return cycle(player, 1);
+    }
+
+    public void duplicatePage(int index) {
         synchronized (visibilityMutex) {
-            int currentPage = getPlayerPage(player);
-            int nextPageIndex = currentPage + 1;
-            
-            // 检查是否有下一页
-            if (nextPageIndex >= size()) {
-                // 如果只有一页或已经是最后一页，则返回第一页（循环）
-                if (size() <= 1) {
-                    return false;
-                }
-                nextPageIndex = 0;
-            }
-            
-            return show(player, nextPageIndex);
+            HologramPage copy = pages.get(index).clone(this, pages.size());
+            copy.preferred(false);
+            pages.add(copy);
+            structureChanged();
         }
     }
 
-    /**
-     * 切换到上一页
-     * 
-     * @param player 玩家
-     * @return 是否成功
-     */
-    public boolean previousPage(Player player) {
-        synchronized (visibilityMutex) {
-            int currentPage = getPlayerPage(player);
-            int prevPageIndex = currentPage - 1;
-            
-            // 检查是否有上一页
-            if (prevPageIndex < 0) {
-                // 如果只有一页或已经是第一页，则返回最后一页（循环）
-                if (size() <= 1) {
-                    return false;
-                }
-                prevPageIndex = size() - 1;
-            }
-            
-            return show(player, prevPageIndex);
+    public boolean rotatePage(Player player) { return cycle(player, 1, true); }
+
+    private boolean cycle(Player player, int step) { return cycle(player, step, false); }
+
+    private boolean cycle(Player player, int step, boolean rotation) {
+        int current = getPlayerPage(player);
+        int count = size();
+        for (int offset = 1; offset < count; offset++) {
+            int candidate = Math.floorMod(current + step * offset, count);
+            HologramPage page = getPage(candidate);
+            if (page != null && (!rotation || page.rotating()) && page.available(player)) return show(player, candidate);
         }
+        return false;
+    }
+
+    public boolean showFirstAvailable(Player player) {
+        for (HologramPage page : pages) {
+            if (page.preferred() && page.available(player)) return show(player, page.getIndex());
+        }
+        for (HologramPage page : pages) {
+            if (page.available(player)) return show(player, page.getIndex());
+        }
+        return false;
+    }
+
+    public boolean previousPage(Player player) {
+        return cycle(player, -1);
     }
 
     /**
@@ -1300,35 +1433,27 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param pageIndex 页索引
      * @return 是否成功
      */
+    public boolean allowed(Player player) {
+        return !destroyed && enabled && visible && !isHideState(player)
+                && (defaultVisibleState || isShowState(player)) && canShow(player);
+    }
+
     public boolean show(Player player, int pageIndex) {
         synchronized (visibilityMutex) {
-            if (!enabled) {
-                return false;
-            }
-
-            if (isHideState(player)) {
-                return false;
-            }
-
-            if (!defaultVisibleState && !isShowState(player)) {
-                return false;
-            }
-
+            if (!allowed(player)) return false;
             HologramPage page = getPage(pageIndex);
-            if (page == null || page.size() == 0) {
+            if (page == null || !page.available(player)) {
                 return false;
             }
 
-            if (!canShow(player)) {
-                return false;
-            }
 
             if (!isInDisplayRange(player)) {
                 return false;
             }
 
             HologramPage currentPage = getPage(player);
-            if (currentPage != null && currentPage != page) {
+            if (currentPage == page) return true;
+            if (currentPage != null) {
                 // 翻页事件（可取消；玩家首次显示不触发）
                 HologramPageSwitchEvent switchEvent = new HologramPageSwitchEvent(player, this, currentPage.getIndex(), pageIndex);
                 Bukkit.getPluginManager().callEvent(switchEvent);
@@ -1350,6 +1475,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
         page.showTo(player);
         viewerPages.put(player.getUniqueId(), pageIndex);
         viewers.add(player.getUniqueId());
+        WooHolograms.getInstance().getHologramManager().track(player, this, true);
         showClickableEntities(player);
     }
 
@@ -1358,17 +1484,15 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     private void hidePageFrom(Player player, HologramPage page) {
         page.hideFromPlayer(player);
-        hideClickableEntities(player);
     }
 
     /**
      * 显示给所有玩家
      */
     public void showAll() {
+        if (batching() || destroyed) return;
         synchronized (visibilityMutex) {
-            if (enabled) {
-                Bukkit.getOnlinePlayers().forEach(player -> show(player, getPlayerPage(player)));
-            }
+            if (enabled) invalidateVisibility();
         }
     }
 
@@ -1393,6 +1517,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
             // 4. 从观看者列表移除
             viewers.remove(player.getUniqueId());
+            WooHolograms.getInstance().getHologramManager().track(player, this, false);
 
             // 5. 清理玩家页面状态
             viewerPages.remove(player.getUniqueId());
@@ -1421,6 +1546,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
             // 4. 从观看者列表移除
             viewers.remove(player.getUniqueId());
+            WooHolograms.getInstance().getHologramManager().track(player, this, false);
 
             // 5. 根据参数决定是否清理页面状态
             if (!keepPageState) {
@@ -1561,7 +1687,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     public void updateAnimations(Player player) {
         synchronized (visibilityMutex) {
             // 1. 检查是否禁用动画
-            if (hasFlag(EnumFlag.DISABLE_ANIMATIONS)) {
+            if (hasFlag(EnumFlag.DISABLE_UPDATING)) {
                 return;
             }
 
@@ -1577,10 +1703,10 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
         synchronized (visibilityMutex) {
             for (HologramPage page : pages) {
                 // TEXT 行通过 PageTextRendererImpl 更新
-                if (page.getPageTextRenderer() != null) {
+                if (!page.getViewers().isEmpty()) {
                     for (UUID uuid : page.getViewers()) {
                         Player p = Bukkit.getPlayer(uuid);
-                        if (p != null) page.getPageTextRenderer().updateText(p);
+                        if (p != null) SchedulerUtil.onPlayer(p, () -> page.getPageTextRenderer().updateText(p));
                     }
                 }
                 // 非 TEXT 行通过各自的渲染器更新
@@ -1617,7 +1743,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             }
 
             // 2. 检查是否禁用动画
-            if (hasFlag(EnumFlag.DISABLE_ANIMATIONS)) {
+            if (hasFlag(EnumFlag.DISABLE_UPDATING)) {
                 return;
             }
 
@@ -1659,15 +1785,16 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             return;
         }
 
+        if (page.hasFlag(EnumFlag.DISABLE_UPDATING)) return;
+
         // 5. TEXT 行动画通过 PageTextRendererImpl 更新
         if (page.getPageTextRenderer() != null) {
             page.getPageTextRenderer().updateText(player);
         }
 
         // 6. 非 TEXT 行动画通过各自的渲染器更新
-        List<HologramLine> lines = new ArrayList<>(page.getLines());
-        for (HologramLine line : lines) {
-            if (line.getType() != HologramType.TEXT) {
+        for (HologramLine line : page.getLines()) {
+            if (line.getType() != HologramType.TEXT && line.dynamic() && line.isVisible(player)) {
                 line.updateAnimations(player);
             }
         }
@@ -1680,6 +1807,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 重新对齐所有行
      */
     public void realignLines() {
+        if (batching()) { layout = true; return; }
         for (HologramPage page : pages) {
             page.realignLines();
         }
@@ -1719,6 +1847,8 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
                     ? location.getWorld().getName() : null;
 
             this.location = location != null ? location.clone() : null;
+            save();
+            invalidateVisibility();
 
             if (oldWorldName != null && !oldWorldName.equals(newWorldName)) {
                 hideAll();
@@ -1727,29 +1857,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
 
             realignLines();
 
-            if (updateViewers && enabled) {
-                if (oldWorldName != null && !oldWorldName.equals(newWorldName)) {
-                    showToNearby();
-                } else {
-                    teleportClickableEntitiesAll();
-
-                    for (HologramPage page : pages) {
-                        // TEXT 行通过 PageTextRendererImpl 传送
-                        if (page.getPageTextRenderer() != null) {
-                            for (UUID uuid : page.getViewers()) {
-                                Player p = Bukkit.getPlayer(uuid);
-                                if (p != null) page.getPageTextRenderer().teleport(p);
-                            }
-                        }
-                        // 非 TEXT 行通过各自的渲染器传送
-                        for (HologramLine line : page.getLines()) {
-                            if (line.getType() != HologramType.TEXT) {
-                                line.updateLocation(true);
-                            }
-                        }
-                    }
-                }
-            }
+            if (updateViewers && enabled && !Objects.equals(oldWorldName, newWorldName)) showToNearby();
         }
     }
 
@@ -1961,6 +2069,8 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setDefaultVisibleState(boolean defaultVisibleState) {
         this.defaultVisibleState = defaultVisibleState;
+        save();
+        invalidateVisibility();
     }
 
     /**
@@ -1970,6 +2080,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setHidePlayer(Player player) {
         hidePlayers.add(player.getUniqueId());
+        SchedulerUtil.onPlayer(player, () -> hide(player));
     }
 
     /**
@@ -1978,7 +2089,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param player 玩家
      */
     public void removeHidePlayer(Player player) {
-        hidePlayers.remove(player.getUniqueId());
+        if (hidePlayers.remove(player.getUniqueId()) && player.isOnline()) invalidateVisibility();
     }
 
     /**
@@ -1998,6 +2109,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void setShowPlayer(Player player) {
         showPlayers.add(player.getUniqueId());
+        invalidateVisibility();
     }
 
     /**
@@ -2006,7 +2118,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @param player 玩家
      */
     public void removeShowPlayer(Player player) {
-        showPlayers.remove(player.getUniqueId());
+        if (showPlayers.remove(player.getUniqueId())) invalidateVisibility();
     }
 
     /**
@@ -2163,39 +2275,9 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * @return 是否处理成功
      */
     public boolean onClick(Player player, int entityId, ClickType clickType) {
-        // 1. 检查全息图是否启用
-        if (!enabled) {
-            return false;
-        }
-
-        // 2. 检查玩家是否正在查看
-        if (!isVisible(player)) {
-            return false;
-        }
-
-        // 3. 获取玩家当前页面
-        HologramPage page = getPage(player);
-        if (page == null) {
-            return false;
-        }
-
-        // 4. 检查 entityId 是否属于此全息图
-        // ClickableHologramRenderer 的实体 ID 不在 page.hasEntity() 中，需要额外检查
-        if (!page.hasEntity(entityId) && !hasEntity(entityId)) {
-            return false;
-        }
-
-        // 5. 检查是否禁用动作
-        if (hasFlag(EnumFlag.DISABLE_ACTIONS)) {
-            return true;
-        }
-
-        // 6. 执行动作
-        // 注意：HologramClickEvent 由数据包监听层（PacketListener）统一触发，
-        // 此处不再重复触发，避免同一点击产生双重事件
-        page.executeActions(player, clickType);
-
-        return true;
+        WooHolograms plugin = WooHolograms.getInstance();
+        return plugin.getHologramManager().getHologramByEntityId(entityId) == this
+                && plugin.getPacketListener().handleClick(player, entityId, clickType, null);
     }
 
     /**
@@ -2234,11 +2316,20 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 
      * @param player 玩家
      */
+    public void worldLoaded(org.bukkit.World world) {
+        synchronized (visibilityMutex) {
+            if (location == null || destroyed) return;
+            location.setWorld(world);
+            realignLines();
+            invalidateVisibility();
+        }
+    }
+
     public void onQuit(Player player) {
         synchronized (visibilityMutex) {
             hide(player);
-            removeShowPlayer(player);
-            removeHidePlayer(player);
+            showPlayers.remove(player.getUniqueId());
+            hidePlayers.remove(player.getUniqueId());
             viewerPages.remove(player.getUniqueId());
         }
     }
@@ -2263,35 +2354,26 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
         if (!saveToFile || storage == null) {
             return;
         }
-        markDirty();
+        if (batching()) modified = true;
+        else if (!destroyed && persistent) revision.incrementAndGet();
     }
 
-    /**
-     * 标记为需要保存
-     */
     public void markDirty() {
-        dirty = true;
+        save();
     }
 
-    /**
-     * 检查是否需要保存
-     */
+    public long revision() {
+        return revision.get();
+    }
+
     public boolean isDirty() {
-        return dirty;
+        return saveToFile && persistent && !destroyed && revision.get() > persisted.get();
     }
 
-    /**
-     * 清除 dirty 标记（包私有，仅 HologramManager 调用）
-     */
-    void clearDirty() {
-        dirty = false;
+    public void saved(long version) {
+        persisted.accumulateAndGet(version, Math::max);
     }
 
-    /**
-     * 获取批量编辑器（HologramEditor API，多处属性修改一次性提交）
-     *
-     * @return 编辑器
-     */
     @Override
     public com.oolongho.holograms.api.hologram.HologramEditor edit() {
         return new HologramEditorImpl(this);
@@ -2301,11 +2383,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 删除
      */
     public void delete() {
-        destroy();
-
-        if (storage != null) {
-            storage.delete(name);
-        }
+        WooHolograms.getInstance().getHologramManager().deleteIfCurrent(this);
     }
 
     /**
@@ -2314,8 +2392,10 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
     public void enable() {
         synchronized (visibilityMutex) {
             enabled = true;
+            invalidateVisibility();
             showAll();
         }
+        save();
     }
 
     /**
@@ -2325,7 +2405,9 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
         synchronized (visibilityMutex) {
             hideAll();
             enabled = false;
+            invalidateVisibility();
         }
+        save();
     }
 
     /**
@@ -2333,9 +2415,14 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public void destroy() {
         synchronized (visibilityMutex) {
+            destroyed = true;
+            bind(null);
             hideAll();
             enabled = false;
             viewerPages.clear();
+            viewers.clear();
+            hidePlayers.clear();
+            showPlayers.clear();
 
             for (HologramPage page : pages) {
                 page.destroy();
@@ -2358,6 +2445,14 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      */
     public Hologram clone(String name, Location location, boolean temp) {
         Hologram hologram = new Hologram(name, location, !temp);
+        hologram.beginBatch();
+        hologram.enabled = enabled;
+        hologram.visible = visible;
+        hologram.type = type;
+        hologram.conditions = conditions;
+        hologram.moveDuration = moveDuration;
+        hologram.interaction = interaction;
+        hologram.rotationTicks = rotationTicks;
         hologram.setAlignment(this.alignment);
         hologram.setBackgroundAlpha(this.backgroundAlpha);
         hologram.setBackgroundColor(this.backgroundColor);
@@ -2381,8 +2476,10 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
         hologram.setBrightness(this.brightness);
         hologram.addFlags(this.flags.toArray(new EnumFlag[this.flags.size()]));
         hologram.setDefaultVisibleState(this.defaultVisibleState);
-        hologram.showPlayers.addAll(this.showPlayers);
-        hologram.hidePlayers.addAll(this.hidePlayers);
+        if (!temp) {
+            hologram.showPlayers.addAll(this.showPlayers);
+            hologram.hidePlayers.addAll(this.hidePlayers);
+        }
 
         for (int i = 0; i < size(); i++) {
             HologramPage page = getPage(i);
@@ -2394,6 +2491,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
             }
         }
 
+        hologram.endBatch();
         return hologram;
     }
 
@@ -2467,21 +2565,7 @@ public class Hologram implements com.oolongho.holograms.api.hologram.Hologram {
      * 显示给附近玩家
      */
     public void showToNearby() {
-        if (!enabled) {
-            return;
-        }
-
-        Location loc = getLocation();
-        if (loc == null || loc.getWorld() == null) {
-            return;
-        }
-
-        double range = getDisplayRange();
-        for (Player player : loc.getWorld().getPlayers()) {
-            if (!isVisible(player) && player.getLocation().distanceSquared(loc) <= range * range) {
-                show(player, 0);
-            }
-        }
+        invalidateVisibility();
     }
 
     /**

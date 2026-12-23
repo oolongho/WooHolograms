@@ -8,7 +8,6 @@ import com.oolongho.holograms.animation.text.ScrollAnimation;
 import com.oolongho.holograms.animation.text.TypewriterAnimation;
 import com.oolongho.holograms.animation.text.WaveAnimation;
 import com.oolongho.holograms.util.Profiler;
-import com.oolongho.holograms.util.SchedulerUtil;
 
 import java.io.File;
 import java.util.Collection;
@@ -45,7 +44,9 @@ public class AnimationManager {
     /**
      * 当前步骤计数器
      */
+    private final Map<String, TextAnimation> extensions = new ConcurrentHashMap<>();
     private final AtomicLong step;
+    private final java.util.Set<String> failed = ConcurrentHashMap.newKeySet();
 
     /**
      * 构造函数
@@ -72,9 +73,10 @@ public class AnimationManager {
         registerAnimation(new GradientAnimation());
 
         this.step.set(0);
+        failed.clear();
 
-        // 异步加载自定义动画
-        SchedulerUtil.runTaskAsynchronously(this::loadCustomAnimations);
+        loadCustomAnimations();
+        extensions.values().forEach(this::registerAnimation);
     }
     
     /**
@@ -88,14 +90,15 @@ public class AnimationManager {
      * 清理动画管理器
      */
     public synchronized void clear() {
+        extensions.clear();
         this.animationMap.clear();
     }
 
     /**
      * 执行一次 tick
      */
-    public void tick() {
-        step.incrementAndGet();
+    public void tick(int elapsedTicks) {
+        step.addAndGet(elapsedTicks);
     }
 
     /**
@@ -124,7 +127,7 @@ public class AnimationManager {
         }
 
         Profiler profiler = Profiler.getInstance();
-        if (profiler.isEnabled()) profiler.start("animation");
+        if (profiler.isEnabled()) profiler.start("animation.parse");
         try {
 
         Matcher matcher = ANIMATION_PATTERN.matcher(string);
@@ -140,7 +143,12 @@ public class AnimationManager {
             TextAnimation animation = getAnimation(animationName);
             if (animation != null) {
                 String[] argsArray = args == null ? new String[0] : args.substring(1).split(",");
-                matcher.appendReplacement(sb, Matcher.quoteReplacement(animation.animate(text, getStep(), argsArray)));
+                try {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(animation.animate(text, getStep(), argsArray)));
+                } catch (RuntimeException error) {
+                    if (failed.add(animationName)) plugin.getLogger().warning("Animation " + animationName + ": " + error);
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(text));
+                }
             } else {
                 matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group()));
             }
@@ -154,7 +162,7 @@ public class AnimationManager {
         return sb.toString();
 
         } finally {
-            if (profiler.isEnabled()) profiler.stop("animation");
+            if (profiler.isEnabled()) profiler.stop("animation.parse");
         }
     }
 
@@ -179,8 +187,13 @@ public class AnimationManager {
      * @param animation 动画实例
      * @return 被替换的动画（如果存在）
      */
-    public TextAnimation registerAnimation(String name, TextAnimation animation) {
-        return animationMap.put(name.toLowerCase(), animation);
+    public synchronized TextAnimation registerAnimation(String name, TextAnimation animation) {
+        String key = name.toLowerCase(java.util.Locale.ROOT);
+        TextAnimation previous = extensions.put(key, animation);
+        if (previous != null) animationMap.values().removeIf(value -> value == previous);
+        registerAnimation(animation);
+        animationMap.put(key, animation);
+        return previous;
     }
 
     /**
@@ -189,8 +202,22 @@ public class AnimationManager {
      * @param animation 动画实例
      * @return 被替换的动画（如果存在）
      */
+    public synchronized void updateCustom(String name, CustomTextAnimation replacement) {
+        String key = name.toLowerCase(java.util.Locale.ROOT);
+        if (extensions.containsKey(key)) return;
+        if (replacement == null) {
+            if (animationMap.get(key) instanceof CustomTextAnimation) animationMap.remove(key);
+        } else {
+            replacement.startAt(getStep());
+            registerAnimation(replacement);
+        }
+    }
+
     public TextAnimation registerAnimation(TextAnimation animation) {
-        return animationMap.put(animation.getName().toLowerCase(), animation);
+        for (String alias : animation.getAliases()) {
+            animationMap.putIfAbsent(alias.toLowerCase(java.util.Locale.ROOT), animation);
+        }
+        return animationMap.put(animation.getName().toLowerCase(java.util.Locale.ROOT), animation);
     }
 
     /**
@@ -199,8 +226,12 @@ public class AnimationManager {
      * @param name 动画名称
      * @return 被移除的动画
      */
-    public TextAnimation unregisterAnimation(String name) {
-        return animationMap.remove(name.toLowerCase());
+    public synchronized TextAnimation unregisterAnimation(String name) {
+        String key = name.toLowerCase(java.util.Locale.ROOT);
+        TextAnimation previous = extensions.remove(key);
+        if (previous == null) return animationMap.remove(key);
+        animationMap.values().removeIf(value -> value == previous);
+        return previous;
     }
 
     /**
@@ -213,7 +244,7 @@ public class AnimationManager {
         if (name == null) {
             return null;
         }
-        return animationMap.get(name.toLowerCase());
+        return animationMap.get(name.toLowerCase(java.util.Locale.ROOT));
     }
 
     /**
@@ -223,7 +254,7 @@ public class AnimationManager {
      * @return 是否存在
      */
     public boolean hasAnimation(String name) {
-        return animationMap.containsKey(name.toLowerCase());
+        return animationMap.containsKey(name.toLowerCase(java.util.Locale.ROOT));
     }
 
     /**
@@ -232,7 +263,7 @@ public class AnimationManager {
      * @return 动画集合
      */
     public Collection<TextAnimation> getAnimations() {
-        return animationMap.values();
+        return java.util.Set.copyOf(animationMap.values());
     }
 
     /**
@@ -241,7 +272,7 @@ public class AnimationManager {
      * @return 动画数量
      */
     public int getAnimationCount() {
-        return animationMap.size();
+        return getAnimations().size();
     }
 
     /**

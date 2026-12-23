@@ -18,6 +18,7 @@ import org.bukkit.World;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 
+import com.oolongho.holograms.visibility.Conditions;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -26,7 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.locks.ReentrantLock;
+import java.nio.file.Files;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
@@ -34,7 +35,7 @@ public class YamlHologramStorage implements HologramStorage {
 
     private final WooHolograms plugin;
     private final File hologramsDir;
-    private final ReentrantLock saveLock = new ReentrantLock();
+    private final VersionedFiles files = new VersionedFiles();
 
     // 世界未加载时暂存的全息图 ID，按世界名分组
     private final Map<String, List<String>> pendingHolograms = new HashMap<>();
@@ -56,33 +57,147 @@ public class YamlHologramStorage implements HologramStorage {
 
     @Override
     public boolean save(Hologram hologram) {
-        String id = hologram.getId();
-        File file = getHologramFile(id);
+        return submit(hologram, false);
+    }
 
-        // 在 visibilityMutex 内读取状态构建快照，保证与状态修改方法的一致性
-        YamlConfiguration yaml;
+    public String snapshot(Hologram hologram) {
         synchronized (hologram.getStateLock()) {
-            yaml = buildYamlSnapshot(hologram);
-        }
-        if (yaml == null) {
-            return false;
-        }
-
-        saveLock.lock();
-        try {
-            return saveYaml(yaml, file);
-        } finally {
-            saveLock.unlock();
+            YamlConfiguration snapshot = buildYamlSnapshot(hologram);
+            return snapshot == null ? null : snapshot.saveToString();
         }
     }
 
-    /**
-     * 构建 Hologram 状态的 YamlConfiguration 快照
-     * 调用者必须在 synchronized (hologram.getStateLock()) 内调用，以保证读取状态的一致性
-     *
-     * @param hologram 全息图
-     * @return YamlConfiguration 快照，location/world 无效时返回 null
-     */
+    public String saveSnapshotAsync(Hologram hologram) {
+        synchronized (hologram.getStateLock()) {
+            String data = snapshot(hologram);
+            return data != null && submit(hologram, true, data) ? data : null;
+        }
+    }
+
+    private boolean submit(Hologram hologram, boolean async) {
+        return submit(hologram, async, null);
+    }
+
+    private boolean submit(Hologram hologram, boolean async, String snapshot) {
+        if (!hologram.isSaveToFile() || !hologram.isPersistent() || hologram.isDestroyed()) return false;
+        try {
+            VersionedFiles.Write write;
+            synchronized (hologram.getStateLock()) {
+                long revision = hologram.revision();
+                java.util.function.Supplier<String> encode;
+                if (snapshot == null) {
+                    YamlConfiguration data = buildYamlSnapshot(hologram);
+                    if (data == null) return false;
+                    encode = data::saveToString;
+                } else encode = () -> snapshot;
+                if (hologram.isDestroyed()) return false;
+                write = new VersionedFiles.Write(getHologramFile(hologram.getId()).toPath(), encode,
+                        () -> {
+                            hologram.saved(revision);
+                            savedAt.put(hologram.getId(), System.currentTimeMillis());
+                            failures.remove(hologram.getId());
+                        }, () -> failures.add(hologram.getId()));
+                files.enqueue(write);
+            }
+            if (async) files.schedule(SchedulerUtil::runTaskAsynchronously,
+                    error -> plugin.getLogger().severe("Save failed, changes retained: " + error));
+            else files.commit(write);
+            return async || !hologram.isDirty();
+        } catch (IOException | RuntimeException error) {
+            plugin.getLogger().severe("Cannot save " + hologram.getName() + ": " + error);
+            return false;
+        }
+    }
+
+    private final Map<String, Long> savedAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<String> failures = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    public Long lastSaved(String id) { return savedAt.get(id); }
+    public boolean saveFailed(String id) { return failures.contains(id); }
+
+    public boolean changed(String id) throws IOException {
+        return files.changed(getHologramFile(id).toPath());
+    }
+
+    public void forget(String id) {
+        savedAt.remove(id);
+        failures.remove(id);
+        files.forget(getHologramFile(id).toPath());
+        pendingHolograms.values().forEach(names -> names.remove(id));
+    }
+
+    public boolean defer(String id) {
+        String world = getWorldNameFromFile(id);
+        if (world == null || plugin.getServer().getWorld(world) != null) return false;
+        List<String> names = pendingHolograms.computeIfAbsent(world, ignored -> new ArrayList<>());
+        if (!names.contains(id)) names.add(id);
+        return true;
+    }
+
+    public String read(String id, String suffix) throws IOException {
+        if (!Set.of("", ".bak", ".recovery").contains(suffix)) throw new IllegalArgumentException(suffix);
+        return Files.readString(getHologramFile(id).toPath().resolveSibling(id + ".yml" + suffix));
+    }
+
+    public void recover(Hologram hologram) {
+        try {
+            var path = getHologramFile(hologram.getId()).toPath();
+            Files.writeString(path.resolveSibling(path.getFileName() + ".recovery"), snapshot(hologram));
+            plugin.getLogger().warning("Saved unsaved changes to " + path + ".recovery");
+        } catch (Exception failure) {
+            plugin.getLogger().severe("Recovery failed: " + failure);
+        }
+    }
+
+    public int queued() {
+        return files.size();
+    }
+
+    public java.util.Set<String> ids() {
+        File[] entries = hologramsDir.listFiles(file -> file.isFile() && file.getName().endsWith(".yml"));
+        if (entries == null) throw new IllegalStateException("Cannot list " + hologramsDir);
+        java.util.Set<String> ids = new java.util.TreeSet<>();
+        for (File file : entries) ids.add(file.getName().substring(0, file.getName().length() - 4));
+        return ids;
+    }
+
+    public YamlConfiguration parse(String raw) throws org.bukkit.configuration.InvalidConfigurationException {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.loadFromString(raw);
+        if (!yaml.contains("location") && !yaml.contains("world")) throw new IllegalArgumentException("Missing location");
+        if (yaml.contains("pages") && !yaml.isList("pages") && !yaml.isConfigurationSection("pages")) {
+            throw new IllegalArgumentException("Expected pages section or list");
+        }
+        for (var entry : yaml.getValues(true).entrySet()) {
+            if (entry.getValue() instanceof Number number && !Double.isFinite(number.doubleValue())) {
+                throw new IllegalArgumentException("Non-finite value at " + entry.getKey());
+            }
+        }
+        return yaml;
+    }
+
+    public Hologram instantiateTemplate(String id, String data, org.bukkit.Location location, String creator)
+            throws org.bukkit.configuration.InvalidConfigurationException {
+        var yaml = parse(data);
+        yaml.set("location", LocationUtil.toString(location));
+        Hologram candidate = decode(id, yaml.saveToString());
+        if (candidate == null) throw new IllegalArgumentException();
+        try {
+            candidate.batch(() -> candidate.getPages().forEach(page -> page.getLines().forEach(line -> {
+                String content = line.getContent().replace("{name}", id).replace("{creator}", creator);
+                if (!content.equals(line.getContent())) line.setContent(content);
+            })));
+            return candidate;
+        } catch (RuntimeException error) {
+            candidate.destroy();
+            throw error;
+        }
+    }
+
+    public Hologram decode(String id, String data) throws org.bukkit.configuration.InvalidConfigurationException {
+        return loadHologram(id, parse(data));
+    }
+
     private YamlConfiguration buildYamlSnapshot(Hologram hologram) {
         String id = hologram.getId();
         YamlConfiguration yaml = new YamlConfiguration();
@@ -103,6 +218,7 @@ public class YamlHologramStorage implements HologramStorage {
         yaml.set("enabled", hologram.isEnabled());
         yaml.set("type", hologram.getType().getId());
         yaml.set("visible", hologram.isVisible());
+        if (!hologram.isDefaultVisibleState()) yaml.set("default-visible", false);
         yaml.set("persistent", hologram.isPersistent());
         yaml.set("line-height", hologram.getLineHeight());
         yaml.set("billboard", hologram.getBillboard().getId());
@@ -137,13 +253,17 @@ public class YamlHologramStorage implements HologramStorage {
         yaml.set("chroma-background", hologram.isChromaBackground());
         yaml.set("chroma-glow", hologram.isChromaGlow());
 
+        if (!hologram.conditions().isEmpty()) yaml.set("conditions", hologram.conditions());
+        if (!hologram.interaction().values().isEmpty()) yaml.set("interaction", hologram.interaction().values());
+        if (hologram.moveDuration() >= 0) yaml.set("teleport-duration", hologram.moveDuration());
+        if (hologram.rotationTicks() > 0) yaml.set("auto-page-ticks", hologram.rotationTicks());
         if (hologram.getPermission() != null && !hologram.getPermission().isEmpty()) {
             yaml.set("permission", hologram.getPermission());
         }
 
         if (!hologram.getFlags().isEmpty()) {
             yaml.set("flags", hologram.getFlags().stream()
-                    .map(EnumFlag::name)
+                    .map(EnumFlag::name).sorted()
                     .collect(Collectors.toList()));
         }
 
@@ -151,12 +271,17 @@ public class YamlHologramStorage implements HologramStorage {
         for (int pageIndex = 0; pageIndex < pages.size(); pageIndex++) {
             HologramPage page = pages.get(pageIndex);
             String pagePath = "pages." + pageIndex;
+            yaml.createSection(pagePath);
+            if (!page.title().isBlank()) yaml.set(pagePath + ".name", page.title());
+            if (!page.rotating()) yaml.set(pagePath + ".rotate", false);
+            if (page.preferred()) yaml.set(pagePath + ".default", true);
+            if (!page.conditions().isEmpty()) yaml.set(pagePath + ".conditions", page.conditions());
 
             saveActions(yaml, pagePath + ".actions", page.getActions());
 
             if (!page.getFlags().isEmpty()) {
                 yaml.set(pagePath + ".flags", page.getFlags().stream()
-                        .map(EnumFlag::name)
+                        .map(EnumFlag::name).sorted()
                         .collect(Collectors.toList()));
             }
 
@@ -166,6 +291,7 @@ public class YamlHologramStorage implements HologramStorage {
                 String linePath = pagePath + ".lines." + lineIndex;
 
                 yaml.set(linePath + ".content", line.getContent());
+                if (!line.isEnabled()) yaml.set(linePath + ".enabled", false);
                 yaml.set(linePath + ".height", line.getBaseHeight());
                 yaml.set(linePath + ".offsetX", line.getOffsetX());
                 yaml.set(linePath + ".offsetY", line.getOffsetY());
@@ -222,13 +348,15 @@ public class YamlHologramStorage implements HologramStorage {
                     yaml.set(linePath + ".chroma-glow", line.getChromaGlow());
                 }
 
+                if (line.moveDuration() >= 0) yaml.set(linePath + ".teleport-duration", line.moveDuration());
+                if (!line.conditions().isEmpty()) yaml.set(linePath + ".conditions", line.conditions());
                 if (line.getPermission() != null && !line.getPermission().isEmpty()) {
                     yaml.set(linePath + ".permission", line.getPermission());
                 }
 
                 if (!line.getFlags().isEmpty()) {
                     yaml.set(linePath + ".flags", line.getFlags().stream()
-                            .map(EnumFlag::name)
+                            .map(EnumFlag::name).sorted()
                             .collect(Collectors.toList()));
                 }
 
@@ -248,9 +376,9 @@ public class YamlHologramStorage implements HologramStorage {
             if (actions == null || actions.isEmpty()) {
                 continue;
             }
-            List<String> actionStrings = new ArrayList<>();
+            List<Object> actionStrings = new ArrayList<>();
             for (Action action : actions) {
-                actionStrings.add(action.toString());
+                actionStrings.add(action.serialize());
             }
             yaml.set(path + "." + clickType.name(), actionStrings);
         }
@@ -262,14 +390,22 @@ public class YamlHologramStorage implements HologramStorage {
         if (!file.exists()) {
             return null;
         }
-        YamlConfiguration yaml = YamlConfiguration.loadConfiguration(file);
-        return loadHologram(id, yaml);
+        try {
+            String data = Files.readString(file.toPath());
+            Hologram result = decode(id, data);
+            if (result != null) files.observed(file.toPath(), data);
+            return result;
+        } catch (Exception error) {
+            plugin.getLogger().warning("Cannot load " + id + ": " + error);
+            return null;
+        }
     }
 
     @Override
     public Map<String, Hologram> loadAll() {
         Map<String, Hologram> holograms = new HashMap<>();
 
+        pendingHolograms.clear();
         File[] files = hologramsDir.listFiles((dir, name) -> name.endsWith(".yml"));
         if (files == null) {
             return holograms;
@@ -277,6 +413,7 @@ public class YamlHologramStorage implements HologramStorage {
 
         for (File file : files) {
             String id = file.getName().substring(0, file.getName().length() - 4);
+            if (!plugin.getHologramManager().isValidName(id)) continue;
             Hologram hologram = load(id);
             if (hologram != null) {
                 holograms.put(id, hologram);
@@ -302,7 +439,7 @@ public class YamlHologramStorage implements HologramStorage {
         // 优先从 location 字符串解析
         String locStr = yaml.getString("location");
         if (locStr != null && !locStr.isEmpty()) {
-            String[] parts = locStr.split(",");
+            String[] parts = locStr.split(locStr.contains(",") ? "," : ":");
             if (parts.length > 0) return parts[0];
         }
         // 兼容旧格式
@@ -324,6 +461,7 @@ public class YamlHologramStorage implements HologramStorage {
 
         Map<String, Hologram> loaded = new HashMap<>();
         for (String id : pendingIds) {
+            if (plugin.getHologramManager().exists(id)) continue;
             Hologram hologram = load(id);
             if (hologram != null) {
                 loaded.put(id, hologram);
@@ -334,11 +472,15 @@ public class YamlHologramStorage implements HologramStorage {
 
     @Override
     public boolean delete(String id) {
-        File file = getHologramFile(id);
-        if (file.exists()) {
-            return file.delete();
+        try {
+            if (!files.delete(getHologramFile(id).toPath())) return false;
+            failures.remove(id);
+            savedAt.remove(id);
+            return true;
+        } catch (IOException failure) {
+            plugin.getLogger().severe("Cannot delete " + id + ": " + failure);
+            return false;
         }
-        return true;
     }
 
     @Override
@@ -354,38 +496,19 @@ public class YamlHologramStorage implements HologramStorage {
 
     @Override
     public boolean saveAsync(Hologram hologram) {
-        String id = hologram.getId();
-        File file = getHologramFile(id);
-
-        // 在 visibilityMutex 内读取状态构建快照，保证与状态修改方法的一致性
-        YamlConfiguration yaml;
-        synchronized (hologram.getStateLock()) {
-            yaml = buildYamlSnapshot(hologram);
-        }
-        if (yaml == null) {
-            return false;
-        }
-
-        // 仅将文件写入操作提交到异步线程，saveLock 串行化文件写入避免交叉
-        YamlConfiguration yamlSnapshot = yaml;
-        File fileSnapshot = file;
-        SchedulerUtil.runTaskAsynchronously(() -> {
-            saveLock.lock();
-            try {
-                saveYaml(yamlSnapshot, fileSnapshot);
-            } finally {
-                saveLock.unlock();
-            }
-        });
-        return true;
+        return submit(hologram, true);
     }
 
     @Override
     public void saveAll() {
+        plugin.getHologramManager().flushAllSync();
     }
 
     @Override
     public void saveAllAsync() {
+        for (Hologram hologram : plugin.getHologramManager().getHolograms()) {
+            if (hologram.isDirty()) saveAsync(hologram);
+        }
     }
 
     private <T> T getCompatValue(ConfigurationSection section, String kebabKey, String camelKey,
@@ -452,8 +575,14 @@ public class YamlHologramStorage implements HologramStorage {
             return null;
         }
 
+        location.checkFinite();
         Hologram hologram = new Hologram(id, location, true);
-        hologram.setStorage(this);
+        hologram.beginBatch();
+        hologram.conditions(Conditions.read(section.get("conditions")));
+        var interaction = section.getConfigurationSection("interaction");
+        if (interaction != null) hologram.interaction(new com.oolongho.holograms.action.InteractionSettings(interaction.getValues(false)));
+        hologram.moveDuration(section.getInt("teleport-duration", -1));
+        hologram.rotateEvery(section.getInt("auto-page-ticks"));
 
         hologram.setEnabled(section.getBoolean("enabled", true));
         String typeId = section.getString("type");
@@ -461,6 +590,7 @@ public class YamlHologramStorage implements HologramStorage {
             hologram.setType(HologramType.fromId(typeId));
         }
         hologram.setVisible(section.getBoolean("visible", true));
+        hologram.setDefaultVisibleState(section.getBoolean("default-visible", true));
         hologram.setPersistent(section.getBoolean("persistent", true));
         hologram.setLineHeight(getCompatDouble(section, "line-height", "lineHeight", 0.25));
         hologram.setBillboard(Billboard.fromId(section.getString("billboard")));
@@ -541,42 +671,44 @@ public class YamlHologramStorage implements HologramStorage {
                 HologramPage page = hologram.addPage();
                 ConfigurationSection pageSection = pagesSection.getConfigurationSection(pageIndex);
 
-                if (pageSection != null) {
-                    loadPageActions(pageSection.getConfigurationSection("actions"), page);
+                if (pageSection == null) throw new IllegalArgumentException("Invalid page " + pageIndex);
+                page.title(pageSection.getString("name", ""));
+                page.rotating(pageSection.getBoolean("rotate", true));
+                page.preferred(pageSection.getBoolean("default"));
+                page.conditions(Conditions.read(pageSection.get("conditions")));
+                loadPageActions(pageSection.getConfigurationSection("actions"), page);
 
-                    // 加载页面级 flags
-                    if (pageSection.contains("flags")) {
-                        List<String> pageFlagList = pageSection.getStringList("flags");
-                        for (String flagStr : pageFlagList) {
-                            try {
-                                EnumFlag flag = EnumFlag.valueOf(flagStr.toUpperCase());
-                                page.addFlags(flag);
-                            } catch (IllegalArgumentException e) {
-                                if (plugin.getConfigManager().isDebug()) {
-                                    plugin.getLogger().warning(() -> "Unknown flag '" + flagStr + "' for page " + pageIndex + " in hologram " + id);
-                                }
+                // 加载页面级 flags
+                if (pageSection.contains("flags")) {
+                    List<String> pageFlagList = pageSection.getStringList("flags");
+                    for (String flagStr : pageFlagList) {
+                        try {
+                            EnumFlag flag = EnumFlag.valueOf(flagStr.toUpperCase());
+                            page.addFlags(flag);
+                        } catch (IllegalArgumentException e) {
+                            if (plugin.getConfigManager().isDebug()) {
+                                plugin.getLogger().warning(() -> "Unknown flag '" + flagStr + "' for page " + pageIndex + " in hologram " + id);
                             }
                         }
                     }
+                }
 
-                    ConfigurationSection linesSection = pageSection.getConfigurationSection("lines");
-                    if (linesSection != null) {
-                        Set<String> lineKeys = linesSection.getKeys(false);
-                        List<String> sortedLineKeys = new ArrayList<>(lineKeys);
-                        sortedLineKeys.sort(Comparator.comparingInt(Integer::parseInt));
-                        for (String lineIndex : sortedLineKeys) {
-                            ConfigurationSection lineSection = linesSection.getConfigurationSection(lineIndex);
-                            if (lineSection != null) {
-                                loadHologramLine(lineSection, page);
-                            } else {
-                                String content = linesSection.getString(lineIndex);
-                                if (content != null) {
-                                    page.addLine(content);
-                                }
+                ConfigurationSection linesSection = pageSection.getConfigurationSection("lines");
+                if (linesSection == null) loadLineList(pageSection.get("lines"), page);
+                if (linesSection != null) {
+                    Set<String> lineKeys = linesSection.getKeys(false);
+                    List<String> sortedLineKeys = new ArrayList<>(lineKeys);
+                    sortedLineKeys.sort(Comparator.comparingInt(Integer::parseInt));
+                    for (String lineIndex : sortedLineKeys) {
+                        ConfigurationSection lineSection = linesSection.getConfigurationSection(lineIndex);
+                        if (lineSection != null) {
+                            loadHologramLine(lineSection, page);
+                        } else {
+                            String content = linesSection.getString(lineIndex);
+                            if (content != null) {
+                                page.addLine(content);
                             }
                         }
-                        // 加载完所有行后统一重建分组（addLine 时偏移=0，setOffsetX/Y/Z 是裸 setter 不触发 rebuild）
-                        page.onLoadComplete();
                     }
                 }
             }
@@ -585,11 +717,15 @@ public class YamlHologramStorage implements HologramStorage {
             if (pagesList != null) {
                 hologram.removePage(0);
                 for (Object pageObj : pagesList) {
-                    if (!(pageObj instanceof Map)) continue;
+                    if (!(pageObj instanceof Map)) throw new IllegalArgumentException("Invalid page entry");
                     @SuppressWarnings("unchecked")
                     Map<String, Object> pageMap = (Map<String, Object>) pageObj;
                     HologramPage page = hologram.addPage();
 
+                    page.title(String.valueOf(pageMap.getOrDefault("name", "")));
+                    page.rotating(!Boolean.FALSE.equals(pageMap.get("rotate")));
+                    page.preferred(Boolean.TRUE.equals(pageMap.get("default")));
+                    page.conditions(Conditions.read(pageMap.get("conditions")));
                     Object actionsObj = pageMap.get("actions");
                     if (actionsObj instanceof Map) {
                         @SuppressWarnings("unchecked")
@@ -610,27 +746,27 @@ public class YamlHologramStorage implements HologramStorage {
                         }
                     }
 
-                    Object linesObj = pageMap.get("lines");
-                    if (linesObj instanceof List) {
-                        @SuppressWarnings("unchecked")
-                        List<Object> linesList = (List<Object>) linesObj;
-                        for (Object lineObj : linesList) {
-                            if (lineObj instanceof Map) {
-                                @SuppressWarnings("unchecked")
-                                Map<String, Object> lineMap = (Map<String, Object>) lineObj;
-                                loadHologramLineFromMap(lineMap, page);
-                            } else if (lineObj instanceof String) {
-                                page.addLine((String) lineObj);
-                            }
-                        }
-                        // 加载完所有行后统一重建分组（addLine 时偏移=0，setOffsetX/Y/Z 是裸 setter 不触发 rebuild）
-                        page.onLoadComplete();
-                    }
+                    loadLineList(pageMap.get("lines"), page);
                 }
             }
         }
 
+        hologram.endBatch();
+        hologram.setStorage(this);
         return hologram;
+    }
+
+    private void loadLineList(Object raw, HologramPage page) {
+        if (raw == null) return;
+        if (!(raw instanceof List<?> lines)) throw new IllegalArgumentException("Invalid lines at page " + page.getIndex());
+        for (Object entry : lines) {
+            if (entry instanceof Map<?, ?> values) {
+                Map<String, Object> line = new HashMap<>();
+                values.forEach((key, value) -> line.put(key.toString(), value));
+                loadHologramLineFromMap(line, page);
+            } else if (entry instanceof String text) page.addLine(text);
+            else throw new IllegalArgumentException("Invalid line on page " + page.getIndex());
+        }
     }
 
     private void loadPageActions(ConfigurationSection section, HologramPage page) {
@@ -643,12 +779,8 @@ public class YamlHologramStorage implements HologramStorage {
                 continue;
             }
 
-            List<String> actionStrings = section.getStringList(clickType.name());
-            for (String actionStr : actionStrings) {
-                Action action = Action.fromString(actionStr);
-                if (action != null) {
-                    page.addAction(clickType, action);
-                }
+            for (Object raw : section.getList(clickType.name(), List.of())) {
+                page.addAction(clickType, Action.read(raw));
             }
         }
     }
@@ -660,12 +792,7 @@ public class YamlHologramStorage implements HologramStorage {
             @SuppressWarnings("unchecked")
             List<Object> actionList = (List<Object>) actionListObj;
             for (Object actionObj : actionList) {
-                if (actionObj instanceof String actionStr) {
-                    Action action = Action.fromString(actionStr);
-                    if (action != null) {
-                        page.addAction(clickType, action);
-                    }
-                }
+                page.addAction(clickType, Action.read(actionObj));
             }
         }
     }
@@ -762,6 +889,9 @@ public class YamlHologramStorage implements HologramStorage {
         if (chromaGlowObj == null) chromaGlowObj = map.get("chromaGlow");
         if (chromaGlowObj instanceof Boolean b) line.setChromaGlow(b);
 
+        line.setEnabled(!Boolean.FALSE.equals(map.get("enabled")));
+        if (map.get("teleport-duration") instanceof Number ticks) line.moveDuration(ticks.intValue());
+        line.conditions(Conditions.read(map.get("conditions")));
         Object permissionObj = map.get("permission");
         if (permissionObj instanceof String permStr && !permStr.isEmpty()) {
             line.setPermission(permStr);
@@ -789,12 +919,7 @@ public class YamlHologramStorage implements HologramStorage {
                 @SuppressWarnings("unchecked")
                 List<Object> actionList = (List<Object>) actionListObj;
                 for (Object actionObj : actionList) {
-                    if (actionObj instanceof String actionStr) {
-                        Action action = Action.fromString(actionStr);
-                        if (action != null) {
-                            line.addAction(clickType, action);
-                        }
-                    }
+                    line.addAction(clickType, Action.read(actionObj));
                 }
             }
         }
@@ -804,7 +929,8 @@ public class YamlHologramStorage implements HologramStorage {
         String content = section.getString("content", "");
         HologramLine line = page.addLine(content);
 
-        line.setHeight(section.getDouble("height", 0.25));
+        line.setEnabled(section.getBoolean("enabled", true));
+        line.setHeight(section.getDouble("height", line.getBaseHeight()));
         line.setOffsetX(section.getDouble("offsetX", 0));
         line.setOffsetY(section.getDouble("offsetY", 0));
         line.setOffsetZ(section.getDouble("offsetZ", 0));
@@ -887,6 +1013,8 @@ public class YamlHologramStorage implements HologramStorage {
             line.setChromaGlow(getCompatBoolean(section, "chroma-glow", "chromaGlow", false));
         }
 
+        line.moveDuration(section.getInt("teleport-duration", -1));
+        line.conditions(Conditions.read(section.get("conditions")));
         String linePermission = section.getString("permission");
         if (linePermission != null && !linePermission.isEmpty()) {
             line.setPermission(linePermission);
@@ -914,25 +1042,10 @@ public class YamlHologramStorage implements HologramStorage {
                     continue;
                 }
 
-                List<String> actionStrings = actionsSection.getStringList(clickType.name());
-                for (String actionStr : actionStrings) {
-                    Action action = Action.fromString(actionStr);
-                    if (action != null) {
-                        line.addAction(clickType, action);
-                    }
+                for (Object raw : actionsSection.getList(clickType.name(), List.of())) {
+                    line.addAction(clickType, Action.read(raw));
                 }
             }
-        }
-    }
-
-    private boolean saveYaml(YamlConfiguration yaml, File file) {
-        try {
-            yaml.save(file);
-            return true;
-        } catch (IOException e) {
-            String errorMsg = e.getMessage();
-            plugin.getLogger().severe(() -> "Cannot save hologram file: " + errorMsg);
-            return false;
         }
     }
 
@@ -969,12 +1082,11 @@ public class YamlHologramStorage implements HologramStorage {
                 continue;
             }
 
-            if (save(hologram)) {
-                count++;
-            }
+            if (save(hologram)) count++;
+            hologram.destroy();
         }
 
-        if (count > 0) {
+        if (count > 0 && count == keys.size()) {
             File backupFile = new File(oldDataDir, "holograms.yml.bak");
             if (oldFile.renameTo(backupFile)) {
                 plugin.getLogger().info("Migrated " + count + " holograms from old format to new format");

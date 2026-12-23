@@ -14,7 +14,6 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.entity.Interaction;
 import org.joml.Vector3fc;
 
-import java.lang.reflect.Field;
 import java.util.Optional;
 
 /**
@@ -117,17 +116,21 @@ class EntityMetadataType<T> {
      * 26.1+ 中这些字段变为 private/protected，无法直接访问
      */
     @SuppressWarnings("unchecked")
-    private static <T> EntityDataAccessor<T> getAccessor(Class<?> holderClass, String fieldName) {
-        try {
-            Field field = holderClass.getDeclaredField(fieldName);
-            field.setAccessible(true);
-            return (EntityDataAccessor<T>) field.get(null);
-        } catch (NoSuchFieldException | IllegalAccessException e) {
-            throw new RuntimeException("Failed to access " + holderClass.getSimpleName() + "." + fieldName, e);
-        }
+    private static <T> EntityDataAccessor<T> getAccessor(Class<?> holderClass, String... fieldNames) {
+        return NmsAccessorRegistry.staticEntityDataAccessor(holderClass, fieldNames);
     }
 
     // 静态实例
+    static final EntityMetadataType<Integer> MOVE_DURATION = optionalDuration();
+
+    private static EntityMetadataType<Integer> optionalDuration() {
+        EntityDataAccessor<Integer> accessor = NmsAccessorRegistry.optionalEntityDataAccessor(
+                Display.class,
+                "DATA_POS_ROT_INTERPOLATION_DURATION_ID",
+                "DATA_INTERPOLATION_DURATION_ID");
+        return accessor == null ? null : new EntityMetadataType<>(accessor);
+    }
+
     static final EntityMetadataType<Byte> ENTITY_PROPERTIES = new EntityMetadataType<>(ENTITY_PROPERTIES_OBJECT);
     static final EntityMetadataType<Optional<Component>> ENTITY_CUSTOM_NAME = new EntityMetadataType<>(ENTITY_CUSTOM_NAME_OBJECT);
     static final EntityMetadataType<Boolean> ENTITY_CUSTOM_NAME_VISIBLE = new EntityMetadataType<>(ENTITY_CUSTOM_NAME_VISIBLE_OBJECT);

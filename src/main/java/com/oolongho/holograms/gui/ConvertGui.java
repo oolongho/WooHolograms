@@ -1,9 +1,7 @@
 package com.oolongho.holograms.gui;
 
 import com.oolongho.holograms.WooHolograms;
-import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.entity.Player;
 
 import java.io.File;
 import java.util.Arrays;
@@ -15,14 +13,12 @@ import java.util.Arrays;
 public class ConvertGui extends GuiScreen {
 
     private final WooHolograms plugin;
-    private final GuiManager guiManager;
-    private final ChatInputManager chatInputManager;
+    private final GuiSession ui;
 
-    public ConvertGui(WooHolograms plugin, GuiManager guiManager, ChatInputManager chatInputManager) {
-        super("convert", plugin.getMessages().get("gui.title-convert"), 27);
-        this.plugin = plugin;
-        this.guiManager = guiManager;
-        this.chatInputManager = chatInputManager;
+    ConvertGui(GuiSession ui) {
+        super("convert", ui.plugin.getMessages().get("gui.title-convert"), 27);
+        this.ui = ui;
+        this.plugin = ui.plugin;
 
         render();
     }
@@ -39,7 +35,7 @@ public class ConvertGui extends GuiScreen {
                         plugin.getMessages().getString("gui.lore-click-back")
                 ))
                 .onClick(context -> {
-                    guiManager.openGui(context.getPlayer(), new HologramListGui(plugin, guiManager, chatInputManager, 0));
+                    ui.run(ui::list);
                 })
                 .build());
 
@@ -52,9 +48,10 @@ public class ConvertGui extends GuiScreen {
                         plugin.getMessages().getString("gui.lore-click-import")
                 ))
                 .onClick(context -> {
-                    Player player = context.getPlayer();
-                    player.closeInventory();
-                    Bukkit.dispatchCommand(player, "wh convert hd");
+                    ui.run(() -> ui.confirm(ui.text("convert") + " · hd", () -> ui.gui.openGui(ui.player, this), () -> {
+                        ui.player.closeInventory();
+                        ui.command("convert hd");
+                    }));
                 })
                 .build());
 
@@ -67,9 +64,10 @@ public class ConvertGui extends GuiScreen {
                         plugin.getMessages().getString("gui.lore-click-import")
                 ))
                 .onClick(context -> {
-                    Player player = context.getPlayer();
-                    player.closeInventory();
-                    Bukkit.dispatchCommand(player, "wh convert cmi");
+                    ui.run(() -> ui.confirm(ui.text("convert") + " · cmi", () -> ui.gui.openGui(ui.player, this), () -> {
+                        ui.player.closeInventory();
+                        ui.command("convert cmi");
+                    }));
                 })
                 .build());
 
@@ -82,9 +80,10 @@ public class ConvertGui extends GuiScreen {
                         plugin.getMessages().getString("gui.lore-click-import")
                 ))
                 .onClick(context -> {
-                    Player player = context.getPlayer();
-                    player.closeInventory();
-                    Bukkit.dispatchCommand(player, "wh convert fh");
+                    ui.run(() -> ui.confirm(ui.text("convert") + " · fh", () -> ui.gui.openGui(ui.player, this), () -> {
+                        ui.player.closeInventory();
+                        ui.command("convert fh");
+                    }));
                 })
                 .build());
 
@@ -102,6 +101,12 @@ public class ConvertGui extends GuiScreen {
                         dhExists ? plugin.getMessages().getString("gui.convert.dh-imported")
                                  : plugin.getMessages().getString("gui.convert.dh-not-found-hint")
                 ))
+                .onClick(context -> {
+                    ui.run(() -> ui.confirm(ui.text("convert") + " · dh", () -> ui.gui.openGui(ui.player, this), () -> {
+                        ui.player.closeInventory();
+                        ui.command("convert dh");
+                    }));
+                })
                 .build());
 
         fillBackground();

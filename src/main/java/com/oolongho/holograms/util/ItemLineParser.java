@@ -66,6 +66,15 @@ public final class ItemLineParser {
         }
 
         String body = content.substring(6).trim();
+        if (body.startsWith("stack:")) {
+            try {
+                if (body.length() > 65536) throw new IllegalArgumentException("Item too large");
+                byte[] bytes = java.util.Base64.getDecoder().decode(body.substring(6));
+                return new Result(ItemStack.deserializeBytes(bytes), false, true);
+            } catch (RuntimeException invalid) {
+                return new Result(new ItemStack(Material.STONE), false, false);
+            }
+        }
 
         // 兼容旧 ":glow" 后缀格式（如 DIAMOND:glow），保留实体发光标志（旧行为）
         boolean legacyGlow = body.toLowerCase(Locale.ROOT).endsWith(":glow");

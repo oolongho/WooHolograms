@@ -40,6 +40,13 @@ public class Profiler {
      *
      * @param section 模块名称
      */
+    private final Map<String, java.util.concurrent.atomic.LongAdder> counters = new ConcurrentHashMap<>();
+    private final Map<String, long[]> samples = new ConcurrentHashMap<>();
+
+    public void count(String name, long amount) {
+        if (enabled) counters.computeIfAbsent(name, ignored -> new java.util.concurrent.atomic.LongAdder()).add(amount);
+    }
+
     public void start(String section) {
         if (!enabled) return;
         startTimes.get().put(section, System.nanoTime());
@@ -57,7 +64,9 @@ public class Profiler {
 
         long elapsed = System.nanoTime() - startTime;
         totalTime.merge(section, elapsed, Long::sum);
-        count.merge(section, 1L, Long::sum);
+        long sequence = count.merge(section, 1L, Long::sum);
+        long[] ring = samples.computeIfAbsent(section, ignored -> new long[512]);
+        synchronized (ring) { ring[(int) ((sequence - 1) % ring.length)] = elapsed; }
     }
 
     /**
@@ -67,7 +76,7 @@ public class Profiler {
      * @return 格式化的报告文本（MiniMessage 格式）
      */
     public String getReport(Messages messages) {
-        if (totalTime.isEmpty()) {
+        if (totalTime.isEmpty() && counters.isEmpty()) {
             return messages.getRaw("gui.profiler.report-empty");
         }
 
@@ -90,18 +99,22 @@ public class Profiler {
               .append("\n");
         }
 
-        // 移除末尾换行
-        if (sb.length() > 0 && sb.charAt(sb.length() - 1) == '\n') {
-            sb.deleteCharAt(sb.length() - 1);
-        }
-
-        return sb.toString();
+        counters.forEach((key, value) -> sb.append(key).append(": ").append(value.sum()).append("\n"));
+        samples.forEach((key, ring) -> {
+            long[] distribution;
+            synchronized (ring) { distribution = java.util.Arrays.stream(ring).filter(value -> value > 0).sorted().toArray(); }
+            if (distribution.length != 0) sb.append(String.format("%s p95=%.3fms p99=%.3fms%n", key,
+                    distribution[(distribution.length - 1) * 95 / 100] / 1e6, distribution[(distribution.length - 1) * 99 / 100] / 1e6));
+        });
+        return sb.toString().stripTrailing();
     }
 
     /**
      * 重置所有统计数据
      */
     public void reset() {
+        counters.clear();
+        samples.clear();
         totalTime.clear();
         count.clear();
         startTimes.remove();

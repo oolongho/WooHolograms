@@ -22,6 +22,11 @@ public class WooHologramsApiImpl implements HologramApi {
     }
 
     @Override
+    public com.oolongho.holograms.api.registry.DisplayData displayData() {
+        return com.oolongho.holograms.util.PlaceholderUtil.displayData();
+    }
+
+    @Override
     public HologramRegistry holograms() {
         return plugin.getHologramManager();
     }

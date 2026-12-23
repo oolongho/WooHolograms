@@ -34,7 +34,7 @@ public class BlinkAnimation extends TextAnimation {
         int speed = 10;
         if (args != null && args.length > 0) {
             try {
-                speed = Math.max(Integer.parseInt(args[0]), 1);
+                speed = Math.clamp(Integer.parseInt(args[0]), 1, 6000);
             } catch (NumberFormatException ignored) {
             }
         }

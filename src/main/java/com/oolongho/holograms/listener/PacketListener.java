@@ -8,7 +8,8 @@ import com.oolongho.holograms.api.event.HologramClickEvent;
 import com.oolongho.holograms.hologram.Hologram;
 import com.oolongho.holograms.hologram.HologramLine;
 import com.oolongho.holograms.hologram.HologramPage;
-import com.oolongho.holograms.nms.versions.FriendlyByteBufWrapper;
+import com.oolongho.holograms.nms.versions.adapter.InteractionDecoder;
+import com.oolongho.holograms.nms.versions.adapter.NmsCapabilities;
 import com.oolongho.holograms.util.SchedulerUtil;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
@@ -37,7 +38,7 @@ public class PacketListener {
     private static final String ATTACK_PACKET_CLASS = "net.minecraft.network.protocol.game.ServerboundAttackPacket";
 
     private final WooHolograms plugin;
-    private final Map<Player, Channel> playerChannels;
+    private final Map<java.util.UUID, Channel> playerChannels;
 
     /** 26.1+ 的攻击包类（运行时反射解析；1.21.x 上不存在则为 null，左键走 InteractPacket 旧路径） */
     private final Class<?> attackPacketClass;
@@ -47,16 +48,25 @@ public class PacketListener {
     public PacketListener(WooHolograms plugin) {
         this.plugin = plugin;
         this.playerChannels = new ConcurrentHashMap<>();
+        plugin.getLogger().info("NMS capabilities: " + NmsCapabilities.current().summary());
 
         Class<?> cls = null;
         java.lang.reflect.Method accessor = null;
-        try {
-            cls = Class.forName(ATTACK_PACKET_CLASS);
-            accessor = cls.getMethod("entityId");
+        if (NmsCapabilities.current().attackPacket()) {
+            try {
+            cls = Class.forName(ATTACK_PACKET_CLASS, false, PacketListener.class.getClassLoader());
+            try {
+                accessor = cls.getMethod("entityId");
+            } catch (NoSuchMethodException ignored) {
+                accessor = cls.getMethod("getEntityId");
+            }
         } catch (ClassNotFoundException ignored) {
             // 1.21.x：ATTACK 仍在 ServerboundInteractPacket 中（actionOrdinal=1），无需本分支
+        } catch (LinkageError unavailable) {
+            plugin.getLogger().warning("ServerboundAttackPacket could not be linked; using interact packet fallback");
         } catch (ReflectiveOperationException e) {
             plugin.getLogger().warning(() -> "解析 ServerboundAttackPacket 失败: " + e.getMessage());
+            }
         }
         this.attackPacketClass = cls;
         this.attackEntityIdAccessor = accessor;
@@ -75,7 +85,7 @@ public class PacketListener {
      * 注销监听器，移除所有玩家的数据包处理器
      */
     public void unregister() {
-        for (Player player : new ArrayList<>(playerChannels.keySet())) {
+        for (Player player : new ArrayList<>(Bukkit.getOnlinePlayers())) {
             uninject(player);
         }
         playerChannels.clear();
@@ -125,7 +135,7 @@ public class PacketListener {
                 return;
             }
             channel.pipeline().addBefore("packet_handler", HANDLER_NAME, handler);
-            playerChannels.putIfAbsent(player, channel);
+            playerChannels.putIfAbsent(player.getUniqueId(), channel);
         } catch (Exception e) {
             if (plugin.getConfigManager().isDebug()) {
                 plugin.getLogger().warning(() -> "注入数据包处理器失败: " + e.getMessage());
@@ -140,17 +150,17 @@ public class PacketListener {
      * @param player 玩家
      */
     public void uninject(Player player) {
-        Channel channel = playerChannels.get(player);
+        Channel channel = playerChannels.get(player.getUniqueId());
         if (channel == null) {
             return;
         }
 
         if (channel.eventLoop().inEventLoop()) {
-            playerChannels.remove(player);
+            playerChannels.remove(player.getUniqueId(), channel);
             removeHandler(channel);
         } else {
             channel.eventLoop().execute(() -> {
-                playerChannels.remove(player);
+                playerChannels.remove(player.getUniqueId(), channel);
                 removeHandler(channel);
             });
         }
@@ -211,39 +221,16 @@ public class PacketListener {
      */
     private boolean handleInteractPacket(Player player, ServerboundInteractPacket packet) {
         try {
-            FriendlyByteBufWrapper buf = FriendlyByteBufWrapper.getInstance();
-            ServerboundInteractPacket.STREAM_CODEC.encode(buf.getSerializer(), packet);
-
-            int entityId = buf.readVarInt();
-            int actionOrdinal = buf.readVarInt();
-
-            if (entityId < 0) {
-                return false;
-            }
-
-            // INTERACT_AT (2) 包含相对于实体原点的点击坐标
-            Float hitY = null;
-            if (actionOrdinal == 2) {
-                buf.readFloat(); // targetX - 暂不使用
-                hitY = buf.readFloat();
-                buf.readFloat(); // targetZ - 暂不使用
-            }
-
-            // 点击数据包入口
-            final int actionOrdinalFinal = actionOrdinal;
-            final Float hitYFinal = hitY;
-            plugin.debug(() -> String.format(
-                    "[Debug.click] packet-received, player=%s, entityId=%d, actionOrdinal=%d, hitY=%s",
-                    player.getName(), entityId, actionOrdinalFinal,
-                    hitYFinal == null ? "null" : String.format("%.3f", hitYFinal)));
-
-            // 切换到主线程处理点击逻辑（mapActionToClickType 需要调用 Bukkit API）
-            final Float finalHitY = hitY;
+            if (!plugin.getConfigManager().isInteractionEnabled()) return false;
+            int entityId = InteractionDecoder.entityId(packet);
+            var target = plugin.getHologramManager().target(entityId);
+            if (target == null) return false;
+            var hit = InteractionDecoder.decode(packet, target.page().getParent().interaction().flag("offhand", false));
+            if (hit == null || hit.height() != null && !Float.isFinite(hit.height())) return false;
             SchedulerUtil.runTask(player, () -> {
-                ClickType clickType = mapActionToClickType(player, actionOrdinal);
-                handleClick(player, entityId, clickType, finalHitY);
+                if (target != plugin.getHologramManager().target(entityId)) return;
+                handleClick(player, entityId, mapActionToClickType(player, hit.action()), hit.height());
             });
-
             return false;
         } catch (Exception e) {
             if (plugin.getConfigManager().isDebug()) {
@@ -290,12 +277,15 @@ public class PacketListener {
                 return;
             }
 
+            var target = plugin.getHologramManager().target(entityId);
+            if (target == null || !plugin.getConfigManager().isInteractionEnabled()) return;
             final int finalEntityId = entityId;
             plugin.debug(() -> String.format(
                     "[Debug.click] packet-received(attack), player=%s, entityId=%d",
                     player.getName(), finalEntityId));
 
             SchedulerUtil.runTask(player, () -> {
+                if (target != plugin.getHologramManager().target(entityId)) return;
                 ClickType clickType = mapActionToClickType(player, 1);
                 handleClick(player, finalEntityId, clickType, null);
             });
@@ -315,14 +305,14 @@ public class PacketListener {
      * @param clickType 点击类型
      * @param hitY      点击位置相对于实体原点的 Y 坐标（仅 INTERACT_AT 时有值）
      */
-    private void handleClick(Player player, int entityId, ClickType clickType, Float hitY) {
+    public boolean handleClick(Player player, int entityId, ClickType clickType, Float hitY) {
         if (!player.isOnline()) {
-            return;
+            return false;
         }
 
         // interaction.enabled = false 时全局禁用点击交互
         if (!plugin.getConfigManager().isInteractionEnabled()) {
-            return;
+            return false;
         }
 
         Hologram hologram = findHologramByEntityId(player, entityId);
@@ -331,118 +321,55 @@ public class PacketListener {
             plugin.debug(() -> String.format(
                     "[Debug.click] hologram-not-found, player=%s, entityId=%d, clickType=%s",
                     player.getName(), entityId, clickType));
-            return;
+            return false;
         }
 
         // 检查是否禁用动作
         if (hologram.hasFlag(com.oolongho.holograms.api.hologram.EnumFlag.DISABLE_ACTIONS)) {
-            return;
+            return false;
         }
 
-        if (plugin.getHologramManager().checkAndSetCooldown(player)) {
-            return;
+        var target = plugin.getHologramManager().target(entityId);
+        HologramPage page = hologram.getPage(player);
+        if (target == null || page == null || !page.isClickable() || page != target.page() || !page.available(player) || !hologram.allowed(player)
+                || page.hasFlag(com.oolongho.holograms.api.hologram.EnumFlag.DISABLE_ACTIONS)) return false;
+        if (target.line() == null && !page.getPageTextRenderer().shown(player, entityId)) return false;
+        if (hitY == null && target.line() == null) hitY = page.calculateHitYFromRay(player, entityId);
+        HologramLine line = target.line() != null ? target.line() : page.getLineByEntityId(entityId, hitY);
+        if (line == null || target.line() != null && !line.isVisible(player) || !line.isEnabled() || !line.canShow(player)
+                || line.hasFlag(com.oolongho.holograms.api.hologram.EnumFlag.DISABLE_ACTIONS)) return false;
+        org.bukkit.Location origin = line.getLocation();
+        var settings = hologram.interaction();
+        if (!settings.flag("attack", true) && (clickType == ClickType.LEFT || clickType == ClickType.SHIFT_LEFT)) return false;
+        var policy = settings.policy(plugin.getConfigManager().getClickPolicy());
+        if (origin == null || player.getWorld() != origin.getWorld()
+                || player.getEyeLocation().distanceSquared(origin) > policy.reach() * policy.reach()) return false;
+        if (!settings.flag("through", true)) {
+            var eye = player.getEyeLocation();
+            var direction = origin.toVector().subtract(eye.toVector());
+            double distance = direction.length();
+            if (SchedulerUtil.isFolia() && !Bukkit.isOwnedByCurrentRegion(eye, (int) Math.ceil(distance / 16))) return false;
+            if (distance > 0.01 && player.getWorld().rayTraceBlocks(eye, direction.normalize(), distance - 0.01,
+                    org.bukkit.FluidCollisionMode.NEVER, true) != null) return false;
         }
-
-        HologramPage page = hologram.getPageByEntityId(entityId);
-        // 当 page 为 null 时，entityId 可能属于 ClickableHologramRenderer（HEAD/SMALLHEAD/ICON/ENTITY 类型行）
-        // ClickableHologramRenderer 的实体 ID 不在 HologramPage.hasEntity() 中，但在 Hologram.hasEntity() 中
-        if (page == null && hologram.hasEntity(entityId)) {
-            page = hologram.getPage(player);
-        }
-
-        // 先完成行路由，再触发事件（事件携带命中行信息）
-        HologramLine line = null;
-        if (page != null) {
-            // 左键（ATTACK）时 Minecraft 不发送 INTERACT_AT 包，hitY=null
-            // 此时无法从数据包获取精确点击坐标，用玩家视线（射线-AABB 相交）估算 hitY
-            if (hitY == null) {
-                Float rayHitY = page.calculateHitYFromRay(player, entityId);
-                if (rayHitY != null) {
-                    hitY = rayHitY;
-                }
-            }
-            // 用 entityId + hitY 路由到具体行
-            // pageTextRenderer.getLineByEntityId 现已支持 Interaction entityId（含 hitY 组内路由）
-            line = page.getLineByEntityId(entityId, hitY);
-        }
-
+        String key = policy.key(hologram.getName(), page.getIndex(), page.getLines().indexOf(line), clickType);
+        if (plugin.getHologramManager().checkAndSetCooldown(player, key, settings.cooldown(plugin.getConfigManager().getClickCooldownTicks()) * 50L)) return false;
         HologramClickEvent event = new HologramClickEvent(hologram, page, line, player, clickType, entityId);
         Bukkit.getPluginManager().callEvent(event);
-
-        if (event.isCancelled()) {
-            // 点击路由：事件被取消
-            final boolean pageFound = page != null;
-            plugin.debug(() -> String.format(
-                    "[Debug.click] event-cancelled, player=%s, entityId=%d, clickType=%s, pageFound=%s",
-                    player.getName(), entityId, clickType, pageFound));
-            return;
-        }
-
-        if (page != null) {
-
-            boolean lineFound = line != null && line.hasActions();
-            int actionCount = lineFound
-                    ? countActions(line, clickType)
-                    : countActions(page, clickType);
-            // 点击路由：页面内行路由结果
-            final Float hitYLog = hitY;
-            final double pageHeightLog = page.getHeight();
-            plugin.debug(() -> String.format(
-                    "[Debug.click] line-route, player=%s, entityId=%d, clickType=%s, lineFound=%s, actionCount=%d, hitY=%s, pageHeight=%.3f",
-                    player.getName(), entityId, clickType, lineFound, actionCount, hitYLog, pageHeightLog));
-            // 动作执行事件（可取消，携带已路由的行）
-            HologramActionExecuteEvent actionEvent = new HologramActionExecuteEvent(player, hologram, page, line, clickType);
-            Bukkit.getPluginManager().callEvent(actionEvent);
-            if (actionEvent.isCancelled()) {
-                return;
-            }
-
-            if (line != null && line.hasActions()) {
-                line.executeActions(player, clickType);
-                return;
-            }
-            // 行无动作时回退到页面级动作
+        if (event.isCancelled()) return false;
+        HologramActionExecuteEvent actionEvent = new HologramActionExecuteEvent(player, hologram, page, line, clickType);
+        Bukkit.getPluginManager().callEvent(actionEvent);
+        if (actionEvent.isCancelled() || target != plugin.getHologramManager().target(entityId)
+                || hologram.getPage(player) != page || !hologram.allowed(player) || !page.available(player) || !line.canShow(player)) return false;
+        boolean route = settings.flag("line-routing", true);
+        boolean match = route && (!line.getActions(clickType).isEmpty() || !line.getActions(ClickType.ANY).isEmpty());
+        if (match) line.executeActions(player, clickType);
+        if (policy.executePage(route && line.hasActions(), match) && hologram.getPage(player) == page && hologram.allowed(player)) {
             page.executeActions(player, clickType);
-            return;
         }
-
-        // 点击路由：回退到全息图级动作
-        HologramPage playerPage = hologram.getPage(player);
-        int holoActionCount = playerPage != null ? countActions(playerPage, clickType) : 0;
-        plugin.debug(() -> String.format(
-                "[Debug.click] holo-fallback, player=%s, entityId=%d, clickType=%s, actionCount=%d",
-                player.getName(), entityId, clickType, holoActionCount));
-        hologram.executeActions(player, clickType);
+        return true;
     }
 
-    /**
-     * 计算指定 ClickType 实际会执行的动作数量（包含 ANY 类型，避免重复计算）
-     * 用于 debug 日志输出
-     *
-     * @param provider 动作持有者（HologramPage 或 HologramLine）
-     * @param clickType 点击类型
-     * @return 动作数量
-     */
-    private int countActions(Object provider, ClickType clickType) {
-        if (provider instanceof HologramPage page) {
-            int count = page.getActions(clickType).size();
-            if (clickType != ClickType.ANY) {
-                count += page.getActions(ClickType.ANY).size();
-            }
-            return count;
-        } else if (provider instanceof HologramLine line) {
-            int count = line.getActions(clickType).size();
-            if (clickType != ClickType.ANY) {
-                count += line.getActions(ClickType.ANY).size();
-            }
-            return count;
-        }
-        return 0;
-    }
-
-    /**
-     * 根据实体 ID 查找全息图
-     */
     private Hologram findHologramByEntityId(Player player, int entityId) {
         Hologram hologram = plugin.getHologramManager().getHologramByEntityId(entityId);
         if (hologram != null && hologram.isEnabled() && hologram.isVisible(player)) {

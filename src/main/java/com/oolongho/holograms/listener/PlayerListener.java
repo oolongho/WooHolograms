@@ -37,6 +37,7 @@ public class PlayerListener implements Listener {
     public void onPlayerQuit(PlayerQuitEvent event) {
         plugin.getPacketListener().uninject(event.getPlayer());
         plugin.getHologramManager().onPlayerQuit(event.getPlayer());
+        plugin.getGuiManager().cleanup(event.getPlayer());
     }
 
     /**

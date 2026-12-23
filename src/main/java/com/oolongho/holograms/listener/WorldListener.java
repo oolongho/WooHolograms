@@ -25,7 +25,7 @@ public class WorldListener implements Listener {
         plugin.getHologramManager().onWorldLoad(event.getWorld().getName());
     }
 
-    @EventHandler(priority = EventPriority.NORMAL)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
         plugin.getHologramManager().onWorldUnload(event.getWorld().getName());
     }
